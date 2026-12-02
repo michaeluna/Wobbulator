@@ -46,11 +46,10 @@ AudioDelay<256> aDel;
 
 int freq = 0;
 int freq2 = 0;
-int faze = 0;
+bool phasorDetuned = false;
 int lfoChooser = 0;
 uint8_t lfoPhase = 0;
 int tremRate = 0;
-int startup = 1;
 int note = 0;
 int gliss = 0;
 int ledcounter = 0;
@@ -82,16 +81,17 @@ void updateControl() {
   echo_cells_1 = echo_cells_3;
   kDelay.set(echo_cells_1);
 
-  unsigned int controlGain = (128u + kTremelo.next()) << 8;
-  aGain.set(controlGain, AUDIO_RATE / CONTROL_RATE);
-
   tremRate = mozziAnalogRead(A3) / 32;
-  kTremelo.setFreq(tremRate);
+  if (tremRate > 0) {
+    kTremelo.setFreq(tremRate);
+    unsigned int controlGain = (128u + kTremelo.next()) << 8;
+    aGain.set(controlGain, AUDIO_RATE / CONTROL_RATE);
+  }
 
   lfoChooser = mozziAnalogRead(A2);
   note = mozziAnalogRead(A4);
   fnote = note;
-  note = map(note, 0, 1023, 21, 84);
+  note = map(note, 0, 1023, 33, 105); // A1 to A7
 
   // Light exactly one LED according to photocell value.
   timer++;
@@ -136,26 +136,26 @@ void updateControl() {
   aSin2.setFreq(kDelay.read(echo_cells_2));
   aSin3.setFreq(kDelay.read(echo_cells_3 * 8));
 
-  if (startup == 1) {
-    aPhasor1.setFreq(freq);
-    aPhasor2.setFreq(freq + 10);
-    startup = 0;
-  }
-
-  faze = mozziAnalogRead(A0);
+  int detuneReading = mozziAnalogRead(A0);
+  // The lower half of the pot covers 0-1 Hz, the upper half 1-10 Hz.
+  float detuneHz = detuneReading <= 512
+      ? detuneReading / 512.0f
+      : 1.0f + (detuneReading - 512) * (9.0f / 511.0f);
+  phasorDetuned = detuneReading != 0;
   aPhasor1.setFreq(freq);
-  aPhasor2.setFreq(freq + (faze / 100));
+  aPhasor2.setFreq(freq + detuneHz);
 }
 
 int updateAudio() {
   char asig1 = (char)(aPhasor1.next() >> 24);
   char asig2 = (char)(aPhasor2.next() >> 24);
 
-  int phased = (asig1 - asig2) / 2;
-  int tremoloed = ((long)phased * aGain.next()) >> 16;
-
   if (waveselect == LOW) {
-    return tremoloed;
+    int phased = phasorDetuned ? (asig1 - asig2) / 2 : asig1;
+    if (tremRate == 0) {
+      return phased;
+    }
+    return ((long)phased * aGain.next()) >> 16;
   }
 
   return 3 * ((int)aSin0.next() + aSin1.next() +
