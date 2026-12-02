@@ -16,7 +16,6 @@ constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
 constexpr uint8_t scaleSize = (highestNote - lowestNote) / 12 * 7 + 1;
-constexpr uint32_t highestPitchQ4 = 66976; // Approximately 4186 Hz (C8).
 const int8_t* waveform = TRIANGLE_VALVE_2048_DATA;
 
 uint32_t carrierPhase, driftPhase, tremPhase, pitchPhase;
@@ -102,7 +101,7 @@ void updatePhotocellPitch(uint16_t reading, bool tuned) {
   uint16_t light = smoothPhotocell(reading);
   uint8_t note = stabilizeMidiNote(cMajorNote(light));
   if (!tuned) {
-    basePitchQ4 = ((uint32_t)light * highestPitchQ4 + 511) / 1023;
+    basePitchQ4 = (uint32_t)light << 4;
     glideTick = tunedGlideTicks;
   } else if (!tunedPitchMode || note != lastTunedNote) {
     glideStartQ4 = basePitchQ4;
