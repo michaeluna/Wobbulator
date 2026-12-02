@@ -1,2 +1,7 @@
-# Wobbulator
-A fun little light theremin + extra goodies. An implementation of Mozzi for the Arduino Nano
+# Wobbulator - Phase Distortion
+
+A phase-distortion variant of [Wobbulator](https://github.com/michaeluna/Wobbulator) for an ATmega328P Arduino Nano with Mozzi and mono PWM audio on D9.
+
+D3 open selects the hollow sine-based voice. D3 grounded selects the zappy resonant voice. A0 sweeps the phase-distortion resonance from off through 10 Hz, with 1 Hz at the midpoint. In zappy mode, the voice retains a little resonance with the sweep off. The firmware tapers the phase-distortion layer at the top of the pitch range.
+
+D2 open selects C-major notes from C2 to C8. D2 grounded selects continuous pitch from about 16.4 Hz to 1023 Hz. A2 controls pitch modulation and A3 controls tremolo. A4 is the photocell. D4, D5 and D7 follow the tremolo, resonance sweep and pitch modulation respectively. A1 adds a quiet sine voice driven by delayed pitch in either pitch mode. Fully down bypasses it. Turn it up for roughly 31 ms to 1 second of pitch delay. D6 is reserved.
