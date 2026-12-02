@@ -15,10 +15,9 @@ constexpr int16_t unityGain = 256; // Audio gain in Q8.
 constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 const int8_t* waveform = TRIANGLE_VALVE_2048_DATA;
 
-uint32_t carrierPhase, driftPhase, tremPhase, pitchPhase;
+uint32_t carrierPhase, driftPhase, tremPhase;
 int32_t carrierSlew;
-uint32_t carrierStep, driftStep, driftTarget, tremStep, tremTarget, pitchStep;
-uint16_t pitchDepth = 256; // Semitones in Q8.
+uint32_t carrierStep, driftStep, driftTarget, tremStep, tremTarget;
 uint16_t baseHz;
 uint16_t phaseFade;
 uint8_t phaseMix; // Wet mix in Q8, capped at 64 (25 percent).
@@ -34,10 +33,10 @@ int8_t waveSample(const int8_t* table, uint32_t phase) {
   return (int8_t)pgm_read_byte(table + (phase >> 21));
 }
 
-// All three rate controls reach 1 Hz at the midpoint.
-uint16_t potRate(uint16_t reading, uint16_t minimum, uint16_t maximum) {
+// Tremolo and phase rate reach 1 Hz at the midpoint.
+uint16_t potRate(uint16_t reading, uint16_t maximum) {
   if (reading <= 512) {
-    return minimum + ((uint32_t)reading * (oneHz - minimum) >> 9);
+    return reading * 2;
   }
   return oneHz + (uint32_t)(reading - 512) * (maximum - oneHz) / 511;
 }
@@ -69,20 +68,7 @@ void pollControls() {
     case 1: {
       uint16_t reading = mozziAnalogRead(A0);
       phaseEnabled = reading != 0;
-      driftTarget = (uint32_t)potRate(reading, 0, 10 * oneHz) << 8;
-      break;
-    }
-    case 2: {
-      uint16_t reading = mozziAnalogRead(A2);
-      // Allow a few ADC counts at the bottom for a reliable off position.
-      if (reading <= 3) {
-        pitchStep = 0;
-        pitchPhase = 0;
-      } else {
-        uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
-        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, 25 * oneHz) << 14;
-        pitchDepth = 256 + (uint32_t)position * (11 * 256) / 1023;
-      }
+      driftTarget = (uint32_t)potRate(reading, 10 * oneHz) << 8;
       break;
     }
     case 3: {
@@ -93,36 +79,15 @@ void pollControls() {
         tremStartGain = tremGain;
         tremFade = 0;
       }
-      tremTarget = (uint32_t)potRate(reading, 0, 25 * oneHz) << 14;
+      tremTarget = (uint32_t)potRate(reading, 25 * oneHz) << 14;
       break;
     }
   }
   slot = (slot + 1) & 3;
 }
 
-uint16_t pitchRatio() {
-  if (pitchStep == 0) {
-    return 32768; // Unity in Q15.
-  }
-  static const uint16_t ratios[] PROGMEM = {
-    32768, 30929, 29193, 27554, 26008, 24548, 23170, 21870, 20643, 19484, 18390, 17358, 16384
-  };
-  pitchPhase += pitchStep;
-  uint16_t position = pitchPhase >> 16;
-  uint16_t triangle = position < 32768 ? position : 65536UL - position;
-  uint16_t bend = (uint32_t)pitchDepth * triangle >> 15;
-  uint8_t whole = bend >> 8;
-  uint8_t fraction = bend;
-  uint16_t ratio = pgm_read_word(ratios + whole);
-  if (fraction) {
-    uint16_t nextRatio = pgm_read_word(ratios + whole + 1);
-    ratio -= (uint32_t)(ratio - nextRatio) * fraction >> 8;
-  }
-  return ratio;
-}
-
 void updatePitch() {
-  uint32_t target = ((uint32_t)baseHz * pitchRatio()) << 3;
+  uint32_t target = (uint32_t)baseHz << 18;
   carrierSlew = ((int32_t)target - (int32_t)carrierStep) / (int16_t)samplesPerTick;
 }
 
@@ -159,10 +124,7 @@ void updateLeds() {
   if (phaseEnabled && ((driftPhase >> 24) & upperHalf)) {
     leds |= _BV(PD5);
   }
-  // D6 is reserved for the former delay control (A1).
-  if (pitchStep && ((pitchPhase >> 24) & upperHalf)) {
-    leds |= _BV(PD7);
-  }
+  // D6 and D7 are unused.
   PORTD = (PORTD & 0x0F) | leds; // Preserve D0-D3, including the switch pull-ups.
 }
 
