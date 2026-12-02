@@ -13,15 +13,20 @@ static_assert(AUDIO_RATE == 16384 && TRIANGLE_VALVE_2048_NUM_CELLS == 2048 &&
 constexpr uint16_t oneHz = 1024; // Pot rates in Q10 Hz.
 constexpr int16_t unityGain = 256; // Audio gain in Q8.
 constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
+constexpr uint8_t lowestNote = 36; // C2
+constexpr uint8_t highestNote = 108; // C8
+constexpr uint8_t scaleSize = (highestNote - lowestNote) / 12 * 7 + 1;
+constexpr uint32_t highestPitchQ4 = 66976; // Approximately 4186 Hz (C8).
 const int8_t* waveform = TRIANGLE_VALVE_2048_DATA;
 
 uint32_t carrierPhase, driftPhase, tremPhase, pitchPhase;
 int32_t carrierSlew;
 uint32_t carrierStep, driftStep, driftTarget, tremStep, tremTarget, pitchStep;
 uint16_t pitchDepth = 256; // Semitones in Q8.
-uint16_t basePitchQ4;
-uint16_t glideStartQ4;
-uint16_t glideTargetQ4;
+uint16_t vibratoDepthQ8;
+uint32_t basePitchQ4;
+uint32_t glideStartQ4;
+uint32_t glideTargetQ4;
 constexpr uint8_t tunedGlideTicks = 12; // Match the reference's three ticks at 64 Hz.
 uint8_t glideTick = tunedGlideTicks;
 bool tunedPitchMode;
@@ -71,14 +76,14 @@ uint16_t smoothPhotocell(uint16_t reading) {
 
 uint8_t cMajorNote(uint16_t reading) {
   static const uint8_t degrees[] PROGMEM = {0, 2, 4, 5, 7, 9, 11};
-  uint8_t degree = (reading * 36u) >> 10;
-  return 36 + 12 * (degree / 7) + pgm_read_byte(degrees + degree % 7);
+  uint8_t degree = (reading * scaleSize) >> 10;
+  return lowestNote + 12 * (degree / 7) + pgm_read_byte(degrees + degree % 7);
 }
 
 uint8_t stabilizeMidiNote(uint8_t note) {
   constexpr uint8_t stabilitySamples = 2;
-  static uint8_t stableNote = 36;
-  static uint8_t candidate = 36;
+  static uint8_t stableNote = lowestNote;
+  static uint8_t candidate = lowestNote;
   static uint8_t samples;
   if (note != candidate) {
     candidate = note;
@@ -97,11 +102,11 @@ void updatePhotocellPitch(uint16_t reading, bool tuned) {
   uint16_t light = smoothPhotocell(reading);
   uint8_t note = stabilizeMidiNote(cMajorNote(light));
   if (!tuned) {
-    basePitchQ4 = light << 4;
+    basePitchQ4 = ((uint32_t)light * highestPitchQ4 + 511) / 1023;
     glideTick = tunedGlideTicks;
   } else if (!tunedPitchMode || note != lastTunedNote) {
     glideStartQ4 = basePitchQ4;
-    glideTargetQ4 = (uint16_t)mtof(note) << 4;
+    glideTargetQ4 = (uint32_t)Q16n16_mtof((Q16n16)note << 16) >> 12;
     glideTick = 0;
   }
   tunedPitchMode = tuned;
@@ -131,7 +136,9 @@ void pollControls() {
         pitchPhase = 0;
       } else {
         uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
-        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, 25 * oneHz) << 14;
+        uint16_t maximumRate = (tunedPitchMode ? 10u : 25u) * oneHz;
+        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, maximumRate) << 14;
+        vibratoDepthQ8 = ((uint32_t)position * 256 + 511) / 1023;
         pitchDepth = 256 + (uint32_t)position * (11 * 256) / 1023;
       }
       break;
@@ -161,6 +168,13 @@ uint16_t pitchRatio() {
   pitchPhase += pitchStep;
   uint16_t position = pitchPhase >> 16;
   uint16_t triangle = position < 32768 ? position : 65536UL - position;
+  if (tunedPitchMode) {
+    int32_t bipolar = (int32_t)triangle * 2 - 32768;
+    int16_t semitonesQ8 = (bipolar * vibratoDepthQ8) / 32768;
+    // Interpolate from unity to the pitch ratio for one semitone in each direction.
+    int16_t slope = semitonesQ8 < 0 ? 1839 : 1948;
+    return 32768L + (int32_t)semitonesQ8 * slope / 256;
+  }
   uint16_t bend = (uint32_t)pitchDepth * triangle >> 15;
   uint8_t whole = bend >> 8;
   uint8_t fraction = bend;
@@ -175,7 +189,7 @@ uint16_t pitchRatio() {
 void updatePitch() {
   if (glideTick < tunedGlideTicks) {
     ++glideTick;
-    int32_t distance = (int32_t)glideTargetQ4 - glideStartQ4;
+    int32_t distance = (int32_t)glideTargetQ4 - (int32_t)glideStartQ4;
     basePitchQ4 = glideStartQ4 + distance * glideTick / tunedGlideTicks;
   }
   uint32_t target = ((uint32_t)basePitchQ4 * pitchRatio()) >> 1;
