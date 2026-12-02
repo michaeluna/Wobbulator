@@ -50,10 +50,44 @@ uint32_t easeStep(uint32_t step, uint32_t target) {
   return step + delta / 32;
 }
 
+uint16_t smoothPhotocell(uint16_t reading) {
+  constexpr uint8_t window = 4;
+  static uint16_t samples[window];
+  static uint16_t total;
+  static uint8_t index;
+  static bool initialized;
+  if (!initialized) {
+    for (uint8_t i = 0; i < window; ++i) {
+      samples[i] = reading;
+    }
+    total = reading * window;
+    initialized = true;
+  }
+
+  total -= samples[index];
+  samples[index] = reading;
+  total += reading;
+  index = (index + 1) % window;
+  return (total + window / 2) / window;
+}
+
+uint8_t cMajorDegree(uint16_t reading) {
+  return (reading * 36u) >> 10;
+}
+
 uint8_t cMajorNote(uint16_t reading) {
   static const uint8_t degrees[] = {0, 2, 4, 5, 7, 9, 11};
-  uint8_t degree = (reading * 36u) >> 10;
-  return 36 + 12 * (degree / 7) + degrees[degree % 7];
+  constexpr int16_t deadband = 4;
+  static uint8_t heldDegree = 36; // Uninitialized; valid degrees are 0-35.
+  uint8_t degree = cMajorDegree(reading);
+  if (heldDegree == 36) {
+    heldDegree = degree;
+  } else if (degree > heldDegree) {
+    heldDegree = cMajorDegree(max(0, (int16_t)reading - deadband));
+  } else if (degree < heldDegree) {
+    heldDegree = cMajorDegree(min(1023, (int16_t)reading + deadband));
+  }
+  return 36 + 12 * (heldDegree / 7) + degrees[heldDegree % 7];
 }
 
 void pollControls() {
@@ -61,8 +95,9 @@ void pollControls() {
   static uint8_t slot;
   switch (slot) {
     case 0: {
-      uint16_t light = mozziAnalogRead(A4);
-      baseHz = digitalRead(2) == HIGH ? mtof(cMajorNote(light)) : light;
+      uint16_t light = smoothPhotocell(mozziAnalogRead(A4));
+      uint8_t tunedNote = cMajorNote(light);
+      baseHz = digitalRead(2) == HIGH ? mtof(tunedNote) : light;
       waveform = digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA;
       break;
     }
