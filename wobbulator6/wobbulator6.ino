@@ -19,7 +19,12 @@ uint32_t carrierPhase, driftPhase, tremPhase, pitchPhase;
 int32_t carrierSlew;
 uint32_t carrierStep, driftStep, driftTarget, tremStep, tremTarget, pitchStep;
 uint16_t pitchDepth = 256; // Semitones in Q8.
-uint16_t baseHz;
+uint16_t basePitchQ4;
+uint16_t glideStartQ4;
+uint16_t glideTargetQ4;
+constexpr uint8_t tunedGlideTicks = 12; // Match the reference's three ticks at 64 Hz.
+uint8_t glideTick = tunedGlideTicks;
+bool tunedPitchMode;
 uint16_t phaseFade;
 uint8_t phaseMix; // Wet mix in Q8, capped at 64 (25 percent).
 bool phaseEnabled;
@@ -51,43 +56,56 @@ uint32_t easeStep(uint32_t step, uint32_t target) {
 }
 
 uint16_t smoothPhotocell(uint16_t reading) {
-  constexpr uint8_t window = 4;
-  static uint16_t samples[window];
-  static uint16_t total;
-  static uint8_t index;
+  constexpr uint8_t smoothingWeightQ8 = 37; // About 100 ms at 64 readings/second.
+  static int32_t smoothedQ8;
   static bool initialized;
+  int32_t targetQ8 = (int32_t)reading << 8;
   if (!initialized) {
-    for (uint8_t i = 0; i < window; ++i) {
-      samples[i] = reading;
-    }
-    total = reading * window;
+    smoothedQ8 = targetQ8;
     initialized = true;
+  } else {
+    smoothedQ8 += ((targetQ8 - smoothedQ8) * smoothingWeightQ8) >> 8;
   }
-
-  total -= samples[index];
-  samples[index] = reading;
-  total += reading;
-  index = (index + 1) % window;
-  return (total + window / 2) / window;
-}
-
-uint8_t cMajorDegree(uint16_t reading) {
-  return (reading * 36u) >> 10;
+  return (smoothedQ8 + 128) >> 8;
 }
 
 uint8_t cMajorNote(uint16_t reading) {
-  static const uint8_t degrees[] = {0, 2, 4, 5, 7, 9, 11};
-  constexpr int16_t deadband = 4;
-  static uint8_t heldDegree = 36; // Uninitialized; valid degrees are 0-35.
-  uint8_t degree = cMajorDegree(reading);
-  if (heldDegree == 36) {
-    heldDegree = degree;
-  } else if (degree > heldDegree) {
-    heldDegree = cMajorDegree(max(0, (int16_t)reading - deadband));
-  } else if (degree < heldDegree) {
-    heldDegree = cMajorDegree(min(1023, (int16_t)reading + deadband));
+  static const uint8_t degrees[] PROGMEM = {0, 2, 4, 5, 7, 9, 11};
+  uint8_t degree = (reading * 36u) >> 10;
+  return 36 + 12 * (degree / 7) + pgm_read_byte(degrees + degree % 7);
+}
+
+uint8_t stabilizeMidiNote(uint8_t note) {
+  constexpr uint8_t stabilitySamples = 2;
+  static uint8_t stableNote = 36;
+  static uint8_t candidate = 36;
+  static uint8_t samples;
+  if (note != candidate) {
+    candidate = note;
+    samples = 1;
+  } else if (samples < stabilitySamples) {
+    ++samples;
   }
-  return 36 + 12 * (heldDegree / 7) + degrees[heldDegree % 7];
+  if (samples >= stabilitySamples) {
+    stableNote = candidate;
+  }
+  return stableNote;
+}
+
+void updatePhotocellPitch(uint16_t reading, bool tuned) {
+  static uint8_t lastTunedNote;
+  uint16_t light = smoothPhotocell(reading);
+  uint8_t note = stabilizeMidiNote(cMajorNote(light));
+  if (!tuned) {
+    basePitchQ4 = light << 4;
+    glideTick = tunedGlideTicks;
+  } else if (!tunedPitchMode || note != lastTunedNote) {
+    glideStartQ4 = basePitchQ4;
+    glideTargetQ4 = (uint16_t)mtof(note) << 4;
+    glideTick = 0;
+  }
+  tunedPitchMode = tuned;
+  lastTunedNote = note;
 }
 
 void pollControls() {
@@ -95,9 +113,7 @@ void pollControls() {
   static uint8_t slot;
   switch (slot) {
     case 0: {
-      uint16_t light = smoothPhotocell(mozziAnalogRead(A4));
-      uint8_t tunedNote = cMajorNote(light);
-      baseHz = digitalRead(2) == HIGH ? mtof(tunedNote) : light;
+      updatePhotocellPitch(mozziAnalogRead<10>(A4), digitalRead(2) == HIGH);
       waveform = digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA;
       break;
     }
@@ -157,7 +173,12 @@ uint16_t pitchRatio() {
 }
 
 void updatePitch() {
-  uint32_t target = ((uint32_t)baseHz * pitchRatio()) << 3;
+  if (glideTick < tunedGlideTicks) {
+    ++glideTick;
+    int32_t distance = (int32_t)glideTargetQ4 - glideStartQ4;
+    basePitchQ4 = glideStartQ4 + distance * glideTick / tunedGlideTicks;
+  }
+  uint32_t target = ((uint32_t)basePitchQ4 * pitchRatio()) >> 1;
   carrierSlew = ((int32_t)target - (int32_t)carrierStep) / (int16_t)samplesPerTick;
 }
 
