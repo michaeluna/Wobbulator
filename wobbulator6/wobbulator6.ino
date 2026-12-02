@@ -1,159 +1,181 @@
-/*  Wobbulator 6
- *
- *  Mozzi-based light-controlled synthesizer. This is a corrected copy of
- *  wobbulator5.ino; the original sketch remains unchanged.
- */
+/* Wobbulator 6, a Mozzi-based light-controlled synthesizer. */
 
 #include <MozziGuts.h>
-#include <Phasor.h>
-#include <Oscil.h>
 #include <tables/triangle_valve_2048_int8.h>
 #include <tables/sin2048_int8.h>
-#include <Line.h>
 #include <mozzi_midi.h>
 
-#define CONTROL_RATE 512
+#define CONTROL_RATE 256
 
-static_assert(TRIANGLE_VALVE_2048_NUM_CELLS == 2048 && SIN2048_NUM_CELLS == 2048,
-              "Waveform lookup requires 2048-sample tables");
-Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> waveform(TRIANGLE_VALVE_2048_DATA);
+static_assert(AUDIO_RATE == 16384 && TRIANGLE_VALVE_2048_NUM_CELLS == 2048 &&
+              SIN2048_NUM_CELLS == 2048, "Fixed-point scales require 16 kHz audio and 2048-entry tables");
 
-Oscil<SIN2048_NUM_CELLS, CONTROL_RATE> kTremelo(SIN2048_DATA);
-constexpr uint16_t unityGain = 32768;
-constexpr uint16_t phaseMixMax = 16384;
-static_assert(AUDIO_RATE == phaseMixMax, "Phase mix ramps over one second at 16384 Hz");
-Line<long> aGain;
-uint16_t tremGain = unityGain;
-uint16_t tremStartGain = unityGain;
-uint16_t tremFadeTicks = CONTROL_RATE;
-bool tremEnabled = false;
-float tremHz = 0.0f;
-float driftHz = 0.0f;
-uint16_t phaseMix = 0;
+constexpr uint16_t oneHz = 1024; // Pot rates in Q10 Hz.
+constexpr int16_t unityGain = 256; // Audio gain in Q8.
+constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
+const int8_t* waveform = TRIANGLE_VALVE_2048_DATA;
 
-Phasor<AUDIO_RATE> carrierPhase;
-Phasor<AUDIO_RATE> driftPhase;
+uint32_t carrierPhase, driftPhase, tremPhase, pitchPhase;
+int32_t carrierSlew;
+uint32_t carrierStep, driftStep, driftTarget, tremStep, tremTarget, pitchStep;
+uint16_t pitchDepth = 256; // Semitones in Q8.
+uint16_t baseHz;
+uint16_t phaseFade;
+uint8_t phaseMix; // Wet mix in Q8, capped at 64 (25 percent).
+bool phaseEnabled;
+bool tremEnabled;
+uint16_t tremFade = CONTROL_RATE;
+int16_t tremStartGain = unityGain;
+int16_t tremGain = unityGain;
+int16_t audioGain = unityGain * samplesPerTick;
+int16_t audioGainStep;
 
-Phasor<CONTROL_RATE> pitchLfo;
-bool phaseEnabled = false;
-int note = 0;
-int gliss = 0;
-int ledcounter = 0;
-int timer = 0;
+int8_t waveSample(const int8_t* table, uint32_t phase) {
+  return (int8_t)pgm_read_byte(table + (phase >> 21));
+}
+
+// All three rate controls reach 1 Hz at the midpoint.
+uint16_t potRate(uint16_t reading, uint16_t minimum, uint16_t maximum) {
+  if (reading <= 512) {
+    return minimum + ((uint32_t)reading * (oneHz - minimum) >> 9);
+  }
+  return oneHz + (uint32_t)(reading - 512) * (maximum - oneHz) / 511;
+}
+
+uint32_t easeStep(uint32_t step, uint32_t target) {
+  int32_t delta = (int32_t)target - (int32_t)step;
+  if (delta > -32 && delta < 32) {
+    return target;
+  }
+  return step + delta / 32;
+}
+
+void pollControls() {
+  // One analog input per control tick; each input is refreshed at 64 Hz.
+  static uint8_t slot;
+  switch (slot) {
+    case 0: {
+      uint16_t light = mozziAnalogRead(A4);
+      baseHz = digitalRead(2) == HIGH ? mtof((int)map(light, 0, 1023, 33, 105)) : light;
+      waveform = digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA;
+
+      static uint8_t litPin;
+      uint8_t pin = constrain(map(light, 300, 800, 4, 7), 4, 7);
+      if (pin != litPin) {
+        if (litPin) {
+          digitalWrite(litPin, LOW);
+        }
+        digitalWrite(pin, HIGH);
+        litPin = pin;
+      }
+      break;
+    }
+    case 1: {
+      uint16_t reading = mozziAnalogRead(A0);
+      phaseEnabled = reading != 0;
+      driftTarget = (uint32_t)potRate(reading, 0, 10 * oneHz) << 8;
+      break;
+    }
+    case 2: {
+      uint16_t reading = mozziAnalogRead(A2);
+      pitchStep = (uint32_t)potRate(reading, (oneHz + 5) / 10, 25 * oneHz) << 14;
+      pitchDepth = 256 + (uint32_t)reading * (11 * 256) / 1023;
+      break;
+    }
+    case 3: {
+      uint16_t reading = mozziAnalogRead(A3);
+      bool enabled = reading != 0;
+      if (enabled != tremEnabled) {
+        tremEnabled = enabled;
+        tremStartGain = tremGain;
+        tremFade = 0;
+      }
+      tremTarget = (uint32_t)potRate(reading, 0, 25 * oneHz) << 14;
+      break;
+    }
+  }
+  slot = (slot + 1) & 3;
+}
+
+void updatePitch() {
+  static const uint16_t ratios[] PROGMEM = {
+    32768, 30929, 29193, 27554, 26008, 24548, 23170, 21870, 20643, 19484, 18390, 17358, 16384
+  };
+  pitchPhase += pitchStep;
+  uint16_t position = pitchPhase >> 16;
+  uint16_t triangle = position < 32768 ? position : 65536UL - position;
+  uint16_t bend = (uint32_t)pitchDepth * triangle >> 15;
+  uint8_t whole = bend >> 8;
+  uint8_t fraction = bend;
+  uint16_t ratio = pgm_read_word(ratios + whole);
+  if (fraction) {
+    uint16_t nextRatio = pgm_read_word(ratios + whole + 1);
+    ratio -= (uint32_t)(ratio - nextRatio) * fraction >> 8;
+  }
+  uint32_t target = ((uint32_t)baseHz * ratio) << 3;
+  carrierSlew = ((int32_t)target - (int32_t)carrierStep) / (int16_t)samplesPerTick;
+}
+
+void updateTremolo() {
+  if (!tremEnabled && tremFade == CONTROL_RATE) {
+    audioGain = unityGain * samplesPerTick;
+    audioGainStep = 0;
+    return;
+  }
+
+  int16_t target = unityGain;
+  if (tremEnabled) {
+    tremStep = easeStep(tremStep, tremTarget);
+    tremPhase += tremStep;
+    target = 128 + waveSample(SIN2048_DATA, tremPhase);
+  }
+  if (tremFade < CONTROL_RATE) {
+    ++tremFade;
+    target = tremStartGain + ((int32_t)(target - tremStartGain) * tremFade >> 8);
+  }
+
+  // Keep six fractional gain bits so each 64-sample ramp reaches its target.
+  audioGain = tremGain * samplesPerTick;
+  audioGainStep = target - tremGain;
+  tremGain = target;
+}
 
 void setup() {
-  aGain.set((long)unityGain << 5);
-
   pinMode(2, INPUT_PULLUP);
   pinMode(3, INPUT_PULLUP);
-  pinMode(4, OUTPUT);
-  pinMode(5, OUTPUT);
-  pinMode(6, OUTPUT);
-  pinMode(7, OUTPUT);
-
+  for (uint8_t pin = 4; pin <= 7; ++pin) {
+    pinMode(pin, OUTPUT);
+  }
   startMozzi(CONTROL_RATE);
 }
 
-float potRate(int reading, float minimumHz) {
-  if (reading <= 512) {
-    return minimumHz + reading * ((1.0f - minimumHz) / 512.0f);
-  }
-  return 1.0f + (reading - 512) * (9.0f / 511.0f);
-}
-
-void updateTremolo(int reading) {
-  bool enabled = reading != 0;
-  if (enabled != tremEnabled) {
-    tremEnabled = enabled;
-    tremStartGain = tremGain;
-    tremFadeTicks = 0;
-  }
-
-  tremHz += (potRate(reading, 0.0f) - tremHz) * (1.0f / 128.0f);
-  uint16_t targetGain = unityGain;
-  if (enabled) {
-    kTremelo.setFreq(tremHz);
-    targetGain = (uint16_t)(128 + kTremelo.next()) << 7;
-  }
-  if (tremFadeTicks < CONTROL_RATE) {
-    ++tremFadeTicks;
-    targetGain = tremStartGain +
-        ((long)targetGain - tremStartGain) * tremFadeTicks / CONTROL_RATE;
-  }
-
-  aGain.set((long)tremGain << 5, (long)targetGain << 5, AUDIO_RATE / CONTROL_RATE);
-  tremGain = targetGain;
-}
-
-float pitchBendRatio(float semitones) {
-  static const float ratios[] = {
-    1.0000000f, 0.9438743f, 0.8908987f, 0.8408964f, 0.7937005f, 0.7491535f, 0.7071068f, 0.6674199f, 0.6299605f, 0.5946036f, 0.5612310f, 0.5297315f, 0.5000000f
-  };
-  uint8_t whole = (uint8_t)semitones;
-  if (whole >= 12) {
-    return ratios[12];
-  }
-  return ratios[whole] + (ratios[whole + 1] - ratios[whole]) * (semitones - whole);
-}
-
 void updateControl() {
-  updateTremolo(mozziAnalogRead(A3));
-  int pitchReading = mozziAnalogRead(A2);
-  int photocell = mozziAnalogRead(A4);
-  note = map(photocell, 0, 1023, 33, 105); // A1 to A7
+  pollControls();
+  updatePitch();
+  updateTremolo();
 
-  // Light exactly one LED according to photocell value.
-  timer++;
-  if (timer >= 10) {
-    ledcounter = constrain(map(mozziAnalogRead(A4), 300, 800, 4, 7), 4, 7);
-    for (int pin = 4; pin <= 7; pin++) {
-      digitalWrite(pin, pin == ledcounter ? HIGH : LOW);
-    }
+  if (phaseEnabled && phaseFade < CONTROL_RATE) {
+    ++phaseFade;
+  } else if (!phaseEnabled && phaseFade) {
+    --phaseFade;
   }
-  if (timer > 11) {
-    timer = 0;
-  }
-
-  gliss = digitalRead(2);
-  // D3 open selects sine; D3 grounded selects triangle.
-  waveform.setTable(digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA);
-
-  // A2 increases the speed and maximum downward bend together.
-  pitchLfo.setFreq(potRate(pitchReading, 0.1f));
-  uint16_t lfoPosition = pitchLfo.next() >> 16;
-  uint16_t triangle = lfoPosition < 32768 ? lfoPosition : 65535 - lfoPosition;
-  float depth = 1.0f + pitchReading * (11.0f / 1023.0f);
-  float baseHz = gliss == HIGH ? mtof(note) : photocell;
-  carrierPhase.setFreq(baseHz * pitchBendRatio(depth * (triangle / 32767.0f)));
-
-  int detuneReading = mozziAnalogRead(A0);
-  phaseEnabled = detuneReading != 0;
-  driftHz += (potRate(detuneReading, 0.0f) - driftHz) * (1.0f / 128.0f);
-  driftPhase.setFreq(driftHz);
+  phaseMix = phaseFade >> 2;
+  driftStep = easeStep(driftStep, driftTarget);
 }
 
 int updateAudio() {
-  uint32_t phase = carrierPhase.next();
-  int sample = waveform.atIndex(phase >> 21);
-
-  if (phaseEnabled) {
-    if (phaseMix < phaseMixMax) {
-      ++phaseMix;
-    }
-  } else if (phaseMix > 0) {
-    --phaseMix;
-  }
-  if (phaseMix > 0) {
-    uint32_t wetPhase = phase + driftPhase.next();
-    int wet = waveform.atIndex(wetPhase >> 21);
-    int thirdHarmonic = waveform.atIndex((wetPhase * 3u) >> 21);
-    wet = (wet + thirdHarmonic) / 2;
-    // The wet voice fades up to 25% over one second.
-    sample += ((long)(wet - sample) * phaseMix) / 65536L;
+  carrierStep += carrierSlew;
+  carrierPhase += carrierStep;
+  int16_t sample = waveSample(waveform, carrierPhase);
+  if (phaseMix) {
+    driftPhase += driftStep;
+    uint32_t wetPhase = carrierPhase + driftPhase;
+    int16_t wet = (waveSample(waveform, wetPhase) + waveSample(waveform, wetPhase * 3u)) >> 1;
+    sample += ((wet - sample) * (int16_t)phaseMix + 128) >> 8;
   }
 
-  long gain = aGain.next() >> 5;
-  return ((long)sample * gain) >> 15;
+  audioGain += audioGainStep;
+  return (sample * (audioGain >> 6)) >> 8;
 }
 
 void loop() {
