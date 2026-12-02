@@ -62,7 +62,7 @@ void pollControls() {
   switch (slot) {
     case 0: {
       uint16_t light = mozziAnalogRead(A4);
-      baseHz = digitalRead(2) == HIGH ? mtof(cMajorNote(light)) : light;
+      baseHz = digitalRead(2) == HIGH ? 440 : mtof(cMajorNote(light)); // Fixed-note A/B test
       waveform = digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA;
       break;
     }
