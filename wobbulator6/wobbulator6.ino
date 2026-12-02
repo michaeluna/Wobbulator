@@ -50,24 +50,20 @@ uint32_t easeStep(uint32_t step, uint32_t target) {
   return step + delta / 32;
 }
 
+uint8_t cMajorNote(uint16_t reading) {
+  static const uint8_t degrees[] = {0, 2, 4, 5, 7, 9, 11};
+  uint8_t degree = (reading * 36u) >> 10;
+  return 36 + 12 * (degree / 7) + degrees[degree % 7];
+}
+
 void pollControls() {
   // One analog input per control tick; each input is refreshed at 64 Hz.
   static uint8_t slot;
   switch (slot) {
     case 0: {
       uint16_t light = mozziAnalogRead(A4);
-      baseHz = digitalRead(2) == HIGH ? mtof((int)map(light, 0, 1023, 33, 105)) : light;
+      baseHz = digitalRead(2) == HIGH ? mtof(cMajorNote(light)) : light;
       waveform = digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA;
-
-      static uint8_t litPin;
-      uint8_t pin = constrain(map(light, 300, 800, 4, 7), 4, 7);
-      if (pin != litPin) {
-        if (litPin) {
-          digitalWrite(litPin, LOW);
-        }
-        digitalWrite(pin, HIGH);
-        litPin = pin;
-      }
       break;
     }
     case 1: {
@@ -78,8 +74,15 @@ void pollControls() {
     }
     case 2: {
       uint16_t reading = mozziAnalogRead(A2);
-      pitchStep = (uint32_t)potRate(reading, (oneHz + 5) / 10, 25 * oneHz) << 14;
-      pitchDepth = 256 + (uint32_t)reading * (11 * 256) / 1023;
+      // Allow a few ADC counts at the bottom for a reliable off position.
+      if (reading <= 3) {
+        pitchStep = 0;
+        pitchPhase = 0;
+      } else {
+        uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
+        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, 25 * oneHz) << 14;
+        pitchDepth = 256 + (uint32_t)position * (11 * 256) / 1023;
+      }
       break;
     }
     case 3: {
@@ -97,7 +100,10 @@ void pollControls() {
   slot = (slot + 1) & 3;
 }
 
-void updatePitch() {
+uint16_t pitchRatio() {
+  if (pitchStep == 0) {
+    return 32768; // Unity in Q15.
+  }
   static const uint16_t ratios[] PROGMEM = {
     32768, 30929, 29193, 27554, 26008, 24548, 23170, 21870, 20643, 19484, 18390, 17358, 16384
   };
@@ -112,7 +118,11 @@ void updatePitch() {
     uint16_t nextRatio = pgm_read_word(ratios + whole + 1);
     ratio -= (uint32_t)(ratio - nextRatio) * fraction >> 8;
   }
-  uint32_t target = ((uint32_t)baseHz * ratio) << 3;
+  return ratio;
+}
+
+void updatePitch() {
+  uint32_t target = ((uint32_t)baseHz * pitchRatio()) << 3;
   carrierSlew = ((int32_t)target - (int32_t)carrierStep) / (int16_t)samplesPerTick;
 }
 
@@ -140,6 +150,22 @@ void updateTremolo() {
   tremGain = target;
 }
 
+void updateLeds() {
+  constexpr uint8_t upperHalf = 0x80;
+  uint8_t leds = 0;
+  if (tremEnabled && ((tremPhase >> 24) & upperHalf)) {
+    leds |= _BV(PD4);
+  }
+  if (phaseEnabled && ((driftPhase >> 24) & upperHalf)) {
+    leds |= _BV(PD5);
+  }
+  // D6 is reserved for the former delay control (A1).
+  if (pitchStep && ((pitchPhase >> 24) & upperHalf)) {
+    leds |= _BV(PD7);
+  }
+  PORTD = (PORTD & 0x0F) | leds; // Preserve D0-D3, including the switch pull-ups.
+}
+
 void setup() {
   pinMode(2, INPUT_PULLUP);
   pinMode(3, INPUT_PULLUP);
@@ -161,6 +187,7 @@ void updateControl() {
   }
   phaseMix = phaseFade >> 2;
   driftStep = easeStep(driftStep, driftTarget);
+  updateLeds();
 }
 
 int updateAudio() {
