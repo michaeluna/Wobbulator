@@ -11,41 +11,20 @@
 #include <tables/sin2048_int8.h>
 #include <Line.h>
 #include <mozzi_midi.h>
-#include <ControlDelay.h>
-#include <RollingAverage.h>
 
 #define CONTROL_RATE 512
 
-// Delay taps must remain inside the 128-cell ControlDelay buffer.
-unsigned int echo_cells_1 = 1;
-unsigned int echo_cells_2 = 4;
-unsigned int echo_cells_3 = 15;
-
-ControlDelay<128, int> kDelay;
-
-// Retained from the original sketch for future waveform expansion.
-Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> aSig(TRIANGLE_VALVE_2048_DATA);
-Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> aSigb(TRIANGLE_VALVE_2048_DATA);
-Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> aSigc(TRIANGLE_VALVE_2048_DATA);
-Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> aSigd(TRIANGLE_VALVE_2048_DATA);
+static_assert(TRIANGLE_VALVE_2048_NUM_CELLS == 2048 && SIN2048_NUM_CELLS == 2048,
+              "Waveform lookup requires 2048-sample tables");
+Oscil<TRIANGLE_VALVE_2048_NUM_CELLS, AUDIO_RATE> waveform(TRIANGLE_VALVE_2048_DATA);
 
 Oscil<SIN2048_NUM_CELLS, CONTROL_RATE> kTremelo(SIN2048_DATA);
 Line<unsigned int> aGain;
 
-Oscil<SIN2048_NUM_CELLS, AUDIO_RATE> aSin0(SIN2048_DATA);
-Oscil<SIN2048_NUM_CELLS, AUDIO_RATE> aSin1(SIN2048_DATA);
-Oscil<SIN2048_NUM_CELLS, AUDIO_RATE> aSin2(SIN2048_DATA);
-Oscil<SIN2048_NUM_CELLS, AUDIO_RATE> aSin3(SIN2048_DATA);
-
-RollingAverage<int, 32> kAverage;
-
-Phasor<AUDIO_RATE> aPhasor1;
-Phasor<AUDIO_RATE> aPhasor2;
-
-AudioDelay<256> aDel;
+Phasor<AUDIO_RATE> carrierPhase;
+Phasor<AUDIO_RATE> driftPhase;
 
 int freq = 0;
-int freq2 = 0;
 bool phasorDetuned = false;
 int lfoChooser = 0;
 uint8_t lfoPhase = 0;
@@ -54,12 +33,9 @@ int note = 0;
 int gliss = 0;
 int ledcounter = 0;
 int timer = 0;
-int waveselect = 0;
-int dtime = 0;
 int fnote = 0;
 
 void setup() {
-  aSig.setFreq(mtof(65.f));
   kTremelo.setFreq(5.5f);
 
   pinMode(2, INPUT_PULLUP);
@@ -73,14 +49,6 @@ void setup() {
 }
 
 void updateControl() {
-  // Map the knob to a safe base delay. The largest read is base * 8,
-  // so limiting the base to 15 keeps all reads within cells 0..127.
-  dtime = mozziAnalogRead(A1);
-  echo_cells_3 = map(dtime, 0, 1023, 1, 15);
-  echo_cells_2 = echo_cells_3 * 4;
-  echo_cells_1 = echo_cells_3;
-  kDelay.set(echo_cells_1);
-
   tremRate = mozziAnalogRead(A3) / 32;
   if (tremRate > 0) {
     kTremelo.setFreq(tremRate);
@@ -106,7 +74,8 @@ void updateControl() {
   }
 
   gliss = digitalRead(2);
-  waveselect = digitalRead(3);
+  // D3 open selects sine; D3 grounded selects triangle.
+  waveform.setTable(digitalRead(3) == HIGH ? SIN2048_DATA : TRIANGLE_VALVE_2048_DATA);
 
   // A2 controls LFO depth. A fixed triangle phase advances at 2 Hz:
   // 512 control updates / 256 phase steps = two cycles per second.
@@ -130,36 +99,31 @@ void updateControl() {
 
   // Prevent modulation from requesting a negative oscillator frequency.
   freq = max(freq, 0);
-  freq2 = freq;
-  aSin0.setFreq(freq2);
-  aSin1.setFreq(kDelay.next(freq2));
-  aSin2.setFreq(kDelay.read(echo_cells_2));
-  aSin3.setFreq(kDelay.read(echo_cells_3 * 8));
-
   int detuneReading = mozziAnalogRead(A0);
   // The lower half of the pot covers 0-1 Hz, the upper half 1-10 Hz.
   float detuneHz = detuneReading <= 512
       ? detuneReading / 512.0f
       : 1.0f + (detuneReading - 512) * (9.0f / 511.0f);
   phasorDetuned = detuneReading != 0;
-  aPhasor1.setFreq(freq);
-  aPhasor2.setFreq(freq + detuneHz);
+  carrierPhase.setFreq(freq);
+  driftPhase.setFreq(detuneHz);
 }
 
 int updateAudio() {
-  char asig1 = (char)(aPhasor1.next() >> 24);
-  char asig2 = (char)(aPhasor2.next() >> 24);
+  uint32_t phase = carrierPhase.next();
+  int sample = waveform.atIndex(phase >> 21); // Top 11 bits index the 2048-sample table.
 
-  if (waveselect == LOW) {
-    int phased = phasorDetuned ? (asig1 - asig2) / 2 : asig1;
-    if (tremRate == 0) {
-      return phased;
-    }
-    return ((long)phased * aGain.next()) >> 16;
+  if (phasorDetuned) {
+    uint32_t wetPhase = phase + driftPhase.next();
+    int wet = waveform.atIndex(wetPhase >> 21);
+    // Keep the photocell-pitched voice dominant and leave room for both voices.
+    sample = (3 * sample + wet) / 4;
   }
 
-  return 3 * ((int)aSin0.next() + aSin1.next() +
-              (aSin2.next() >> 1) + (aSin3.next() >> 2)) >> 3;
+  if (tremRate == 0) {
+    return sample;
+  }
+  return ((long)sample * aGain.next()) >> 16;
 }
 
 void loop() {
