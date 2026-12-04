@@ -298,8 +298,8 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
     headroom = (3072 - hz) / 6;
   }
 
-  uint16_t hollowMix = (40u * phaseFade) >> 8;
-  uint16_t zappyMix = 80 + ((80u * phaseFade) >> 8);
+  uint16_t hollowMix = (77u * phaseFade) >> 8; // Fade from dry to 30%.
+  uint16_t zappyMix = 77 + ((51u * phaseFade) >> 8); // Fade from 30% to 50%.
   uint16_t wetMix = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
   phaseMix = wetMix * headroom >> 8;
 
