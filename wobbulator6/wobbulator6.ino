@@ -288,28 +288,19 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
     voiceBlend -= 16;
   }
 
-  // Fade the harmonically rich part across the top of the playing range.
-  // Both its level and its resonance ratio taper between 1536 and 3072 Hz.
-  uint16_t hz = pitchStepTarget >> 18;
-  uint16_t headroom = 256;
-  if (hz >= 3072) {
-    headroom = 0;
-  } else if (hz > 1536) {
-    headroom = (3072 - hz) / 6;
-  }
-
   uint16_t hollowMix = 51 + ((77u * phaseFade) >> 8); // Fade from 20% to 50%.
   uint16_t zappyMix = 128 + ((102u * phaseFade) >> 8); // Fade from 50% to 90%.
-  uint16_t wetMix = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
-  phaseMix = wetMix * headroom >> 8;
+  phaseMix = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
 
   // Match the optotheremin's resonant counter, synced to the base oscillator.
   // A0 sweeps the counter's frequency ratio instead of detuning a second note.
-  uint16_t hollowExcess = (154u * sweep) >> 8;
-  uint16_t zappyExcess = 128 + ((410UL * sweep) >> 8);
+  uint16_t hollowExcess = sweep; // 1x to 2x.
+  uint16_t zappyExcess = 128 + ((640UL * sweep) >> 8); // 1.5x to 4x.
   uint16_t excess = hollowExcess + ((uint32_t)(zappyExcess - hollowExcess) * voiceBlend >> 8);
-  uint16_t ratioQ8 = 256 + ((uint32_t)excess * headroom >> 8);
-  uint32_t target = (pitchStepTarget >> 8) * ratioQ8;
+  uint16_t ratioQ8 = 256 + excess;
+  // Slew at quarter scale so a resonant step beyond one cycle per sample
+  // stays representable. Expand it with unsigned wrap at the phase accumulator.
+  uint32_t target = (pitchStepTarget >> 10) * ratioQ8;
   resonanceSlew = ((int32_t)target - (int32_t)resonanceStep) / (int16_t)samplesPerTick;
 }
 
@@ -363,7 +354,7 @@ int updateAudio() {
     if (carrierPhase < previousPhase) {
       resonancePhase = 0;
     } else {
-      resonancePhase += resonanceStep;
+      resonancePhase += resonanceStep << 2;
     }
     // The descending optotheremin window takes the PD signal to zero at sync.
     uint8_t window = 255 - (carrierPhase >> 24);
