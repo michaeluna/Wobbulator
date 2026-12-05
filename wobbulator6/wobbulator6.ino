@@ -12,8 +12,10 @@ static_assert(AUDIO_RATE == 16384 &&
 constexpr uint16_t oneHz = 1024; // Pot rates in Q10 Hz.
 constexpr int16_t unityGain = 256; // Audio gain in Q8.
 constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
-constexpr uint8_t echoBufferSize = 128;
-constexpr uint8_t minimumEchoDelay = 4;
+constexpr uint16_t maximumLfoRateQ10 = 60 * oneHz;
+constexpr uint8_t echoControlDivider = 4;
+constexpr uint8_t echoBufferSize = 64;
+constexpr uint8_t minimumEchoDelay = 2;
 constexpr uint8_t maximumEchoMix = 48; // 18.75 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
@@ -43,14 +45,16 @@ int16_t tremStartGain = unityGain;
 int16_t tremGain = unityGain;
 int16_t audioGain = unityGain * samplesPerTick;
 int16_t audioGainStep;
-uint16_t echoHistory[echoBufferSize]; // Phase increment in 0.25 Hz units.
+uint16_t echoHistory[echoBufferSize]; // Base pitch in eighths of a hertz.
 uint8_t echoWrite;
+uint8_t echoCount;
 uint8_t echoDelay = minimumEchoDelay;
 uint8_t echoDelayTarget = minimumEchoDelay;
 uint8_t echoMix;
+int16_t echoGain;
+int8_t echoGainStep;
 bool echoEnabled;
 uint32_t echoPhase, echoStep;
-int32_t echoSlew;
 
 int8_t waveSample(const int8_t* table, uint32_t phase) {
   return (int8_t)pgm_read_byte(table + (phase >> 21));
@@ -127,7 +131,7 @@ void updatePhotocellPitch(uint16_t reading, bool tuned) {
 }
 
 void pollControls() {
-  // One analog input per control tick; each input is refreshed at 64 Hz.
+  // Read one analog input per tick. A1 and A3 share one slot at 32 Hz each.
   static uint8_t slot;
   switch (slot) {
     case 0: {
@@ -138,7 +142,7 @@ void pollControls() {
     case 1: {
       uint16_t reading = mozziAnalogRead(A0);
       phaseEnabled = reading != 0;
-      phaseLfoTarget = (uint32_t)potRate(reading, 0, 25 * oneHz) << 14;
+      phaseLfoTarget = (uint32_t)potRate(reading, 0, maximumLfoRateQ10) << 14;
       break;
     }
     case 2: {
@@ -149,7 +153,7 @@ void pollControls() {
         pitchPhase = 0;
       } else {
         uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
-        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, 25 * oneHz) << 14;
+        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, maximumLfoRateQ10) << 14;
         pitchAmountQ8 = ((uint32_t)position * 256 + 511) / 1023;
       }
       break;
@@ -158,12 +162,15 @@ void pollControls() {
       static bool pollEcho;
       pollEcho = !pollEcho;
       if (pollEcho) {
+        static uint16_t lastEchoReading;
         uint16_t reading = mozziAnalogRead<10>(A1);
-        echoEnabled = reading > 3;
-        if (echoEnabled) {
+        echoEnabled = echoEnabled ? reading > 3 : reading >= 7;
+        if (echoEnabled && (reading == 1023 || abs((int)reading - (int)lastEchoReading) >= 4)) {
+          lastEchoReading = reading;
           echoDelayTarget = minimumEchoDelay +
               (uint32_t)(reading - 4) * (echoBufferSize - 1 - minimumEchoDelay) / 1019UL;
         }
+        break;
       }
       uint16_t reading = mozziAnalogRead(A3);
       bool enabled = reading != 0;
@@ -172,7 +179,7 @@ void pollControls() {
         tremStartGain = tremGain;
         tremFade = 0;
       }
-      tremTarget = (uint32_t)potRate(reading, 0, 25 * oneHz) << 14;
+      tremTarget = (uint32_t)potRate(reading, 0, maximumLfoRateQ10) << 14;
       break;
     }
   }
@@ -205,12 +212,12 @@ uint16_t pitchRatio() {
   return ratio;
 }
 
-int32_t phaseSlew(uint32_t target, uint32_t current, uint16_t samples) {
+int32_t phaseSlew(uint32_t target, uint32_t current) {
   // Divide the unsigned distance before converting it to a signed increment.
   if (target >= current) {
-    return (int32_t)((target - current) / samples);
+    return (int32_t)((target - current) / samplesPerTick);
   }
-  return -(int32_t)((current - target) / samples);
+  return -(int32_t)((current - target) / samplesPerTick);
 }
 
 uint32_t updatePitch() {
@@ -220,7 +227,7 @@ uint32_t updatePitch() {
     basePitchQ4 = glideStartQ4 + distance * glideTick / tunedGlideTicks;
   }
   uint32_t target = basePitchQ4 * pitchRatio();
-  carrierSlew = phaseSlew(target, carrierStep, samplesPerTick);
+  carrierSlew = phaseSlew(target, carrierStep);
   return target;
 }
 
@@ -304,37 +311,58 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   // Slew at one-eighth scale so a resonant step beyond one cycle per sample
   // stays representable. Expand it with unsigned wrap at the phase accumulator.
   uint32_t target = (pitchStepTarget >> 11) * ratioQ8;
-  resonanceSlew = phaseSlew(target, resonanceStep, samplesPerTick);
+  resonanceSlew = phaseSlew(target, resonanceStep);
 }
 
-void updateEcho(uint32_t pitchStepTarget) {
-  // A 128 Hz pitch history keeps just under one second in 256 bytes.
-  static bool storePitch;
-  storePitch = !storePitch;
-  if (storePitch) {
+void updateEcho() {
+  static uint8_t tick;
+  static uint32_t targetStep;
+  static int32_t glideStep;
+  static uint8_t glideRemaining;
+  if (tick == 0) {
     if (echoDelay < echoDelayTarget) {
       ++echoDelay;
     } else if (echoDelay > echoDelayTarget) {
       --echoDelay;
     }
 
-    echoHistory[echoWrite] = (pitchStepTarget + 32768UL) >> 16;
-    uint8_t tap = (echoWrite + echoBufferSize - echoDelay) & (echoBufferSize - 1);
-    uint32_t target = (uint32_t)echoHistory[tap] << 16;
+    // Like the optotheremin looper, store the note/control pitch before effects.
+    uint32_t sourcePitchQ4 = tunedPitchMode ? glideTargetQ4 : basePitchQ4;
+    echoHistory[echoWrite] = (sourcePitchQ4 + 1) >> 1;
+    uint8_t delay = min(echoDelay, echoCount);
+    uint8_t tap = (echoWrite + echoBufferSize - delay) & (echoBufferSize - 1);
+    uint32_t nextTarget = (uint32_t)echoHistory[tap] << 15;
     echoWrite = (echoWrite + 1) & (echoBufferSize - 1);
-    if (echoMix) {
-      echoSlew = phaseSlew(target, echoStep, 2 * samplesPerTick);
-    } else {
-      echoStep = target;
-      echoSlew = 0;
+    if (echoCount < echoBufferSize - 1) {
+      ++echoCount;
+    }
+    if (nextTarget != targetStep) {
+      targetStep = nextTarget;
+      int32_t distance = (int32_t)targetStep - (int32_t)echoStep;
+      glideStep = distance / tunedGlideTicks;
+      glideRemaining = tunedGlideTicks;
     }
   }
+  tick = (tick + 1) & (echoControlDivider - 1);
 
-  if (echoEnabled && echoMix < maximumEchoMix) {
-    ++echoMix;
-  } else if (!echoEnabled && echoMix) {
-    --echoMix;
+  // Retune with portamento and preserve oscillator phase between notes.
+  if (!echoMix || glideRemaining == 1) {
+    echoStep = targetStep;
+    glideRemaining = 0;
+  } else if (glideRemaining) {
+    echoStep += glideStep;
+    --glideRemaining;
   }
+
+  uint8_t nextMix = echoMix;
+  if (echoEnabled && nextMix < maximumEchoMix) {
+    ++nextMix;
+  } else if (!echoEnabled && nextMix) {
+    --nextMix;
+  }
+  echoGain = echoMix * samplesPerTick;
+  echoGainStep = (int8_t)nextMix - (int8_t)echoMix;
+  echoMix = nextMix;
 }
 
 void updateControl() {
@@ -342,7 +370,7 @@ void updateControl() {
   uint32_t pitchStepTarget = updatePitch();
   updateTremolo();
   updatePhaseDistortion(pitchStepTarget);
-  updateEcho(pitchStepTarget);
+  updateEcho();
   updateLeds();
 }
 
@@ -365,11 +393,11 @@ int updateAudio() {
     sample = (sample * (256 - (int16_t)phaseMix) + wet * (int16_t)phaseMix) >> 8;
   }
 
-  if (echoMix) {
-    echoStep += echoSlew;
+  if (echoGain || echoGainStep) {
+    echoGain += echoGainStep;
     echoPhase += echoStep;
-    int16_t echo = echoStep ? waveSample(SIN2048_DATA, echoPhase) : 0;
-    sample = (sample * (256 - (int16_t)echoMix) + echo * (int16_t)echoMix) >> 8;
+    int16_t echo = waveSample(SIN2048_DATA, echoPhase);
+    sample += ((echo - sample) * (echoGain >> 6)) >> 8;
   }
 
   audioGain += audioGainStep;
