@@ -15,7 +15,7 @@ constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 constexpr uint16_t maximumLfoRateQ10 = 60 * oneHz;
 constexpr uint16_t maximumTremoloRateQ10 = 30 * oneHz;
 constexpr uint16_t delayBufferSize = 512;
-constexpr uint8_t maximumDelayMix = 48; // 18.75 percent in Q8.
+constexpr uint8_t maximumDelayMix = 102; // 40 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
 constexpr uint8_t scaleSize = (highestNote - lowestNote) / 12 * 7 + 1;
@@ -140,7 +140,12 @@ void pollControls() {
     }
     case 1: {
       uint16_t reading = mozziAnalogRead(A0);
-      phaseEnabled = reading != 0;
+      bool enabled = reading != 0;
+      if (enabled && !phaseEnabled) {
+        phaseLfoPhase = 0;
+        phaseLfoStep = 0;
+      }
+      phaseEnabled = enabled;
       phaseLfoTarget = (uint32_t)potRate(reading, 0, maximumLfoRateQ10) << 14;
       break;
     }
@@ -177,6 +182,10 @@ void pollControls() {
       bool enabled = reading != 0;
       if (enabled != tremEnabled) {
         tremEnabled = enabled;
+        if (enabled) {
+          tremPhase = 0;
+          tremStep = 0;
+        }
         tremStartGain = tremGain;
         tremFade = 0;
       }
@@ -259,14 +268,16 @@ void updateTremolo() {
 void updateLeds() {
   constexpr uint8_t upperHalf = 0x80;
   uint8_t leds = 0;
-  if (tremEnabled && ((tremPhase >> 24) & upperHalf)) {
+  if (!tremEnabled || ((tremPhase >> 24) & upperHalf)) {
     leds |= _BV(PD4);
   }
-  if (phaseEnabled && ((phaseLfoPhase >> 24) & upperHalf)) {
+  if (!phaseEnabled || ((phaseLfoPhase >> 24) & upperHalf)) {
     leds |= _BV(PD5);
   }
-  // D6 is reserved for the former delay control (A1).
-  if (pitchStep && ((pitchPhase >> 24) & upperHalf)) {
+  if (!delayEnabled) {
+    leds |= _BV(PD6);
+  }
+  if (!pitchStep || ((pitchPhase >> 24) & upperHalf)) {
     leds |= _BV(PD7);
   }
   PORTD = (PORTD & 0x0F) | leds; // Preserve D0-D3, including the switch pull-ups.
@@ -324,9 +335,9 @@ void updateDelay() {
 
   uint8_t nextMix = delayMix;
   if (delayEnabled && nextMix < maximumDelayMix) {
-    ++nextMix;
+    nextMix = min(maximumDelayMix, (uint8_t)(nextMix + 2));
   } else if (!delayEnabled && nextMix) {
-    --nextMix;
+    nextMix -= min(nextMix, (uint8_t)2);
   }
   delayGain = delayMix * samplesPerTick;
   delayGainStep = (int8_t)nextMix - (int8_t)delayMix;
