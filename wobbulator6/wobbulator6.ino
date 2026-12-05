@@ -204,7 +204,10 @@ void pollControls() {
         break;
       }
       uint16_t reading = readPot(A3);
-      bool enabled = reading != 0;
+      // The reversed pot may stop a few ADC counts short of the rail.
+      constexpr uint16_t offThreshold = 24;
+      constexpr uint16_t onThreshold = 32;
+      bool enabled = tremEnabled ? reading > offThreshold : reading >= onThreshold;
       if (enabled != tremEnabled) {
         tremEnabled = enabled;
         if (enabled) {
@@ -214,7 +217,9 @@ void pollControls() {
         tremStartGain = tremGain;
         tremFade = 0;
       }
-      tremTarget = (uint32_t)potRate(reading, 0, maximumTremoloRateQ10) << 14;
+      uint16_t position = enabled ?
+          (uint32_t)(reading - offThreshold) * 1023 / (1023 - offThreshold) : 0;
+      tremTarget = (uint32_t)potRate(position, 0, maximumTremoloRateQ10) << 14;
       break;
     }
   }
