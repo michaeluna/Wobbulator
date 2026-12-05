@@ -15,6 +15,10 @@ constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 constexpr uint16_t maximumLfoRateQ10 = 60 * oneHz;
 constexpr uint16_t maximumTremoloRateQ10 = 30 * oneHz;
 constexpr uint16_t delayBufferSize = 512;
+constexpr uint16_t minimumDelayQ6 = 1049; // 1 ms at 16384 samples per second.
+constexpr uint16_t midpointDelayQ6 = 10486; // 10 ms.
+constexpr uint16_t maximumDelayQ6 = 32506; // 31 ms.
+constexpr uint16_t maximumDelayLfoRateQ10 = 25 * oneHz;
 constexpr uint8_t maximumDelayMix = 102; // 40 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
@@ -46,10 +50,13 @@ int16_t audioGain = unityGain * samplesPerTick;
 int16_t audioGainStep;
 int8_t delayBuffer[delayBufferSize];
 uint16_t delayWrite;
-uint16_t delaySamples = 1;
-uint16_t delayTarget = 1;
-uint16_t previousDelaySamples = 1;
-uint8_t delayCrossfade;
+uint16_t delayBaseQ6 = minimumDelayQ6;
+uint16_t delayTargetQ6 = minimumDelayQ6;
+uint16_t delayTapQ6 = minimumDelayQ6;
+uint32_t delayPositionQ12 = (uint32_t)minimumDelayQ6 << 6;
+int16_t delayPositionStep;
+uint32_t delayLfoPhase;
+uint32_t delayLfoStep;
 uint8_t delayMix;
 int16_t delayGain;
 int8_t delayGainStep;
@@ -129,6 +136,18 @@ void updatePhotocellPitch(uint16_t reading, bool tuned) {
   lastTunedNote = note;
 }
 
+uint16_t readPot(uint8_t pin) {
+  return 1023 - mozziAnalogRead<10>(pin);
+}
+
+uint16_t delayTimeQ6(uint16_t position) {
+  if (position <= 512) {
+    return minimumDelayQ6 + ((uint32_t)position * (midpointDelayQ6 - minimumDelayQ6) >> 9);
+  }
+  return midpointDelayQ6 +
+      (uint32_t)(position - 512) * (maximumDelayQ6 - midpointDelayQ6) / 511;
+}
+
 void pollControls() {
   // Read one analog input per tick. A1 and A3 share one slot at 32 Hz each.
   static uint8_t slot;
@@ -139,7 +158,7 @@ void pollControls() {
       break;
     }
     case 1: {
-      uint16_t reading = mozziAnalogRead(A0);
+      uint16_t reading = readPot(A0);
       bool enabled = reading != 0;
       if (enabled && !phaseEnabled) {
         phaseLfoPhase = 0;
@@ -150,7 +169,7 @@ void pollControls() {
       break;
     }
     case 2: {
-      uint16_t reading = mozziAnalogRead(A2);
+      uint16_t reading = readPot(A2);
       // Allow a few ADC counts at the bottom for a reliable off position.
       if (reading <= 3) {
         pitchStep = 0;
@@ -167,18 +186,24 @@ void pollControls() {
       pollDelay = !pollDelay;
       if (pollDelay) {
         static uint16_t lastDelayReading;
-        uint16_t reading = mozziAnalogRead<10>(A1);
+        uint16_t reading = readPot(A1);
         bool wasEnabled = delayEnabled;
         delayEnabled = delayEnabled ? reading > 3 : reading >= 7;
         if (delayEnabled && (!wasEnabled || reading == 1023 ||
                             abs((int)reading - (int)lastDelayReading) >= 4)) {
           lastDelayReading = reading;
-          uint16_t position = max(reading, (uint16_t)7) - 7;
-          delayTarget = 1 + ((uint32_t)position * (delayBufferSize - 1)) / 1016;
+          delayTargetQ6 = delayTimeQ6(reading);
+          uint16_t rateQ10 = (uint32_t)reading * maximumDelayLfoRateQ10 / 1023;
+          delayLfoStep = (uint32_t)rateQ10 << 14;
+        }
+        if (!delayEnabled) {
+          delayLfoStep = 0;
+        } else if (!wasEnabled) {
+          delayLfoPhase = 0;
         }
         break;
       }
-      uint16_t reading = mozziAnalogRead(A3);
+      uint16_t reading = readPot(A3);
       bool enabled = reading != 0;
       if (enabled != tremEnabled) {
         tremEnabled = enabled;
@@ -274,7 +299,7 @@ void updateLeds() {
   if (!phaseEnabled || ((phaseLfoPhase >> 24) & upperHalf)) {
     leds |= _BV(PD5);
   }
-  if (!delayEnabled) {
+  if (!delayEnabled || ((delayLfoPhase >> 24) & upperHalf)) {
     leds |= _BV(PD6);
   }
   if (!pitchStep || ((pitchPhase >> 24) & upperHalf)) {
@@ -327,11 +352,21 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
 }
 
 void updateDelay() {
-  if (delayTarget != delaySamples) {
-    previousDelaySamples = delaySamples;
-    delaySamples = delayTarget;
-    delayCrossfade = delayMix ? samplesPerTick : 0;
+  int16_t difference = (int32_t)delayTargetQ6 - delayBaseQ6;
+  delayBaseQ6 += (difference > -8 && difference < 8) ? difference : difference / 8;
+  uint16_t target = delayBaseQ6;
+  if (delayEnabled) {
+    // Start the sine at its trough so engagement begins at the base delay.
+    uint8_t sine = 128 + waveSample(SIN2048_DATA, delayLfoPhase + 0xC0000000UL);
+    uint16_t depthQ6 = (delayBaseQ6 - minimumDelayQ6) >> 3;
+    target -= (uint32_t)depthQ6 * sine >> 8;
+    delayLfoPhase += delayLfoStep;
   }
+
+  // Slew the fractional read position over one control interval.
+  delayPositionQ12 = (uint32_t)delayTapQ6 << 6;
+  delayPositionStep = (int32_t)target - delayTapQ6;
+  delayTapQ6 = target;
 
   uint8_t nextMix = delayMix;
   if (delayEnabled && nextMix < maximumDelayMix) {
@@ -378,11 +413,13 @@ int updateAudio() {
   if (delayGain || delayGainStep) {
     delayGain += delayGainStep;
     constexpr uint16_t mask = delayBufferSize - 1;
-    int16_t delayed = delayBuffer[(delayWrite - delaySamples) & mask];
-    if (delayCrossfade) {
-      int16_t previous = delayBuffer[(delayWrite - previousDelaySamples) & mask];
-      delayed += ((previous - delayed) * --delayCrossfade) >> 6;
-    }
+    delayPositionQ12 += delayPositionStep;
+    uint16_t tapQ6 = delayPositionQ12 >> 6;
+    uint16_t tap = (delayWrite - (tapQ6 >> 6)) & mask;
+    uint8_t fraction = tapQ6 & 63;
+    int16_t delayed = delayBuffer[tap];
+    int16_t older = delayBuffer[(tap - 1) & mask];
+    delayed += ((older - delayed) * fraction) >> 6;
     // Store the processed dry sample before mixing to keep this a single repeat.
     delayBuffer[delayWrite] = sample;
     delayWrite = (delayWrite + 1) & mask;
