@@ -13,10 +13,9 @@ constexpr uint16_t oneHz = 1024; // Pot rates in Q10 Hz.
 constexpr int16_t unityGain = 256; // Audio gain in Q8.
 constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 constexpr uint16_t maximumLfoRateQ10 = 60 * oneHz;
-constexpr uint8_t echoControlDivider = 4;
-constexpr uint8_t echoBufferSize = 64;
-constexpr uint8_t minimumEchoDelay = 2;
-constexpr uint8_t maximumEchoMix = 48; // 18.75 percent in Q8.
+constexpr uint16_t maximumTremoloRateQ10 = 30 * oneHz;
+constexpr uint16_t delayBufferSize = 512;
+constexpr uint8_t maximumDelayMix = 48; // 18.75 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
 constexpr uint8_t scaleSize = (highestNote - lowestNote) / 12 * 7 + 1;
@@ -45,16 +44,16 @@ int16_t tremStartGain = unityGain;
 int16_t tremGain = unityGain;
 int16_t audioGain = unityGain * samplesPerTick;
 int16_t audioGainStep;
-uint16_t echoHistory[echoBufferSize]; // Base pitch in eighths of a hertz.
-uint8_t echoWrite;
-uint8_t echoCount;
-uint8_t echoDelay = minimumEchoDelay;
-uint8_t echoDelayTarget = minimumEchoDelay;
-uint8_t echoMix;
-int16_t echoGain;
-int8_t echoGainStep;
-bool echoEnabled;
-uint32_t echoPhase, echoStep;
+int8_t delayBuffer[delayBufferSize];
+uint16_t delayWrite;
+uint16_t delaySamples = 1;
+uint16_t delayTarget = 1;
+uint16_t previousDelaySamples = 1;
+uint8_t delayCrossfade;
+uint8_t delayMix;
+int16_t delayGain;
+int8_t delayGainStep;
+bool delayEnabled;
 
 int8_t waveSample(const int8_t* table, uint32_t phase) {
   return (int8_t)pgm_read_byte(table + (phase >> 21));
@@ -159,16 +158,18 @@ void pollControls() {
       break;
     }
     case 3: {
-      static bool pollEcho;
-      pollEcho = !pollEcho;
-      if (pollEcho) {
-        static uint16_t lastEchoReading;
+      static bool pollDelay;
+      pollDelay = !pollDelay;
+      if (pollDelay) {
+        static uint16_t lastDelayReading;
         uint16_t reading = mozziAnalogRead<10>(A1);
-        echoEnabled = echoEnabled ? reading > 3 : reading >= 7;
-        if (echoEnabled && (reading == 1023 || abs((int)reading - (int)lastEchoReading) >= 4)) {
-          lastEchoReading = reading;
-          echoDelayTarget = minimumEchoDelay +
-              (uint32_t)(reading - 4) * (echoBufferSize - 1 - minimumEchoDelay) / 1019UL;
+        bool wasEnabled = delayEnabled;
+        delayEnabled = delayEnabled ? reading > 3 : reading >= 7;
+        if (delayEnabled && (!wasEnabled || reading == 1023 ||
+                            abs((int)reading - (int)lastDelayReading) >= 4)) {
+          lastDelayReading = reading;
+          uint16_t position = max(reading, (uint16_t)7) - 7;
+          delayTarget = 1 + ((uint32_t)position * (delayBufferSize - 1)) / 1016;
         }
         break;
       }
@@ -179,7 +180,7 @@ void pollControls() {
         tremStartGain = tremGain;
         tremFade = 0;
       }
-      tremTarget = (uint32_t)potRate(reading, 0, maximumLfoRateQ10) << 14;
+      tremTarget = (uint32_t)potRate(reading, 0, maximumTremoloRateQ10) << 14;
       break;
     }
   }
@@ -314,55 +315,22 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   resonanceSlew = phaseSlew(target, resonanceStep);
 }
 
-void updateEcho() {
-  static uint8_t tick;
-  static uint32_t targetStep;
-  static int32_t glideStep;
-  static uint8_t glideRemaining;
-  if (tick == 0) {
-    if (echoDelay < echoDelayTarget) {
-      ++echoDelay;
-    } else if (echoDelay > echoDelayTarget) {
-      --echoDelay;
-    }
-
-    // Like the optotheremin looper, store the note/control pitch before effects.
-    uint32_t sourcePitchQ4 = tunedPitchMode ? glideTargetQ4 : basePitchQ4;
-    echoHistory[echoWrite] = (sourcePitchQ4 + 1) >> 1;
-    uint8_t delay = min(echoDelay, echoCount);
-    uint8_t tap = (echoWrite + echoBufferSize - delay) & (echoBufferSize - 1);
-    uint32_t nextTarget = (uint32_t)echoHistory[tap] << 15;
-    echoWrite = (echoWrite + 1) & (echoBufferSize - 1);
-    if (echoCount < echoBufferSize - 1) {
-      ++echoCount;
-    }
-    if (nextTarget != targetStep) {
-      targetStep = nextTarget;
-      int32_t distance = (int32_t)targetStep - (int32_t)echoStep;
-      glideStep = distance / tunedGlideTicks;
-      glideRemaining = tunedGlideTicks;
-    }
-  }
-  tick = (tick + 1) & (echoControlDivider - 1);
-
-  // Retune with portamento and preserve oscillator phase between notes.
-  if (!echoMix || glideRemaining == 1) {
-    echoStep = targetStep;
-    glideRemaining = 0;
-  } else if (glideRemaining) {
-    echoStep += glideStep;
-    --glideRemaining;
+void updateDelay() {
+  if (delayTarget != delaySamples) {
+    previousDelaySamples = delaySamples;
+    delaySamples = delayTarget;
+    delayCrossfade = delayMix ? samplesPerTick : 0;
   }
 
-  uint8_t nextMix = echoMix;
-  if (echoEnabled && nextMix < maximumEchoMix) {
+  uint8_t nextMix = delayMix;
+  if (delayEnabled && nextMix < maximumDelayMix) {
     ++nextMix;
-  } else if (!echoEnabled && nextMix) {
+  } else if (!delayEnabled && nextMix) {
     --nextMix;
   }
-  echoGain = echoMix * samplesPerTick;
-  echoGainStep = (int8_t)nextMix - (int8_t)echoMix;
-  echoMix = nextMix;
+  delayGain = delayMix * samplesPerTick;
+  delayGainStep = (int8_t)nextMix - (int8_t)delayMix;
+  delayMix = nextMix;
 }
 
 void updateControl() {
@@ -370,7 +338,7 @@ void updateControl() {
   uint32_t pitchStepTarget = updatePitch();
   updateTremolo();
   updatePhaseDistortion(pitchStepTarget);
-  updateEcho();
+  updateDelay();
   updateLeds();
 }
 
@@ -393,15 +361,26 @@ int updateAudio() {
     sample = (sample * (256 - (int16_t)phaseMix) + wet * (int16_t)phaseMix) >> 8;
   }
 
-  if (echoGain || echoGainStep) {
-    echoGain += echoGainStep;
-    echoPhase += echoStep;
-    int16_t echo = waveSample(SIN2048_DATA, echoPhase);
-    sample += ((echo - sample) * (echoGain >> 6)) >> 8;
+  audioGain += audioGainStep;
+  sample = (sample * (audioGain >> 6)) >> 8;
+
+  if (delayGain || delayGainStep) {
+    delayGain += delayGainStep;
+    constexpr uint16_t mask = delayBufferSize - 1;
+    int16_t delayed = delayBuffer[(delayWrite - delaySamples) & mask];
+    if (delayCrossfade) {
+      int16_t previous = delayBuffer[(delayWrite - previousDelaySamples) & mask];
+      delayed += ((previous - delayed) * --delayCrossfade) >> 6;
+    }
+    // Store the processed dry sample before mixing to keep this a single repeat.
+    delayBuffer[delayWrite] = sample;
+    delayWrite = (delayWrite + 1) & mask;
+    return sample + (((delayed - sample) * (delayGain >> 6)) >> 8);
   }
 
-  audioGain += audioGainStep;
-  return (sample * (audioGain >> 6)) >> 8;
+  delayBuffer[delayWrite] = sample;
+  delayWrite = (delayWrite + 1) & (delayBufferSize - 1);
+  return sample;
 }
 
 void loop() {
