@@ -14,6 +14,9 @@ constexpr int16_t unityGain = 256; // Audio gain in Q8.
 constexpr uint16_t samplesPerTick = AUDIO_RATE / CONTROL_RATE;
 constexpr uint16_t maximumLfoRateQ10 = 60 * oneHz;
 constexpr uint16_t maximumTremoloRateQ10 = 30 * oneHz;
+// Off thresholds allow reversed pots to stop short of the ADC rail.
+constexpr uint16_t potOffThreshold = 24;
+constexpr uint16_t potOnThreshold = 32;
 constexpr uint16_t delayBufferSize = 512;
 constexpr uint16_t minimumDelayQ6 = 1049; // 1 ms at 16384 samples per second.
 constexpr uint16_t midpointDelayQ6 = 10486; // 10 ms.
@@ -159,13 +162,15 @@ void pollControls() {
     }
     case 1: {
       uint16_t reading = readPot(A0);
-      bool enabled = reading != 0;
+      bool enabled = phaseEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
       if (enabled && !phaseEnabled) {
         phaseLfoPhase = 0;
         phaseLfoStep = 0;
       }
       phaseEnabled = enabled;
-      phaseLfoTarget = (uint32_t)potRate(reading, 0, maximumLfoRateQ10) << 14;
+      uint16_t position = enabled ?
+          (uint32_t)(reading - potOffThreshold) * 1023 / (1023 - potOffThreshold) : 0;
+      phaseLfoTarget = (uint32_t)potRate(position, 0, maximumLfoRateQ10) << 14;
       break;
     }
     case 2: {
@@ -204,10 +209,7 @@ void pollControls() {
         break;
       }
       uint16_t reading = readPot(A3);
-      // The reversed pot may stop a few ADC counts short of the rail.
-      constexpr uint16_t offThreshold = 24;
-      constexpr uint16_t onThreshold = 32;
-      bool enabled = tremEnabled ? reading > offThreshold : reading >= onThreshold;
+      bool enabled = tremEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
       if (enabled != tremEnabled) {
         tremEnabled = enabled;
         if (enabled) {
@@ -218,7 +220,7 @@ void pollControls() {
         tremFade = 0;
       }
       uint16_t position = enabled ?
-          (uint32_t)(reading - offThreshold) * 1023 / (1023 - offThreshold) : 0;
+          (uint32_t)(reading - potOffThreshold) * 1023 / (1023 - potOffThreshold) : 0;
       tremTarget = (uint32_t)potRate(position, 0, maximumTremoloRateQ10) << 14;
       break;
     }
