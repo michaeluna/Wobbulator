@@ -25,8 +25,7 @@ uint32_t carrierPhase, resonancePhase, phaseLfoPhase, tremPhase, pitchPhase;
 int32_t carrierSlew, resonanceSlew;
 uint32_t carrierStep, resonanceStep, phaseLfoStep, phaseLfoTarget;
 uint32_t tremStep, tremTarget, pitchStep;
-uint16_t pitchDepth = 256; // Semitones in Q8.
-uint16_t vibratoDepthQ8;
+uint16_t pitchAmountQ8;
 uint32_t basePitchQ4;
 uint32_t glideStartQ4;
 uint32_t glideTargetQ4;
@@ -139,7 +138,7 @@ void pollControls() {
     case 1: {
       uint16_t reading = mozziAnalogRead(A0);
       phaseEnabled = reading != 0;
-      phaseLfoTarget = (uint32_t)potRate(reading, 0, 10 * oneHz) << 14;
+      phaseLfoTarget = (uint32_t)potRate(reading, 0, 25 * oneHz) << 14;
       break;
     }
     case 2: {
@@ -150,10 +149,8 @@ void pollControls() {
         pitchPhase = 0;
       } else {
         uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
-        uint16_t maximumRate = (tunedPitchMode ? 10u : 25u) * oneHz;
-        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, maximumRate) << 14;
-        vibratoDepthQ8 = ((uint32_t)position * 256 + 511) / 1023;
-        pitchDepth = 256 + (uint32_t)position * (11 * 256) / 1023;
+        pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, 25 * oneHz) << 14;
+        pitchAmountQ8 = ((uint32_t)position * 256 + 511) / 1023;
       }
       break;
     }
@@ -184,30 +181,36 @@ void pollControls() {
 
 uint16_t pitchRatio() {
   if (pitchStep == 0) {
-    return 32768; // Unity in Q15.
+    return 16384; // Unity in Q14.
   }
   static const uint16_t ratios[] PROGMEM = {
-    32768, 30929, 29193, 27554, 26008, 24548, 23170, 21870, 20643, 19484, 18390, 17358, 16384
+    8192, 8679, 9195, 9742, 10321, 10935, 11585, 12274, 13004, 13777, 14596, 15464, 16384, 17358, 18390, 19484, 20643, 21870, 23170, 24548, 26008, 27554, 29193, 30929, 32768
   };
   pitchPhase += pitchStep;
   uint16_t position = pitchPhase >> 16;
   uint16_t triangle = position < 32768 ? position : 65536UL - position;
-  if (tunedPitchMode) {
-    int32_t bipolar = (int32_t)triangle * 2 - 32768;
-    int16_t semitonesQ8 = (bipolar * vibratoDepthQ8) / 32768;
-    // Interpolate from unity to the pitch ratio for one semitone in each direction.
-    int16_t slope = semitonesQ8 < 0 ? 1839 : 1948;
-    return 32768L + (int32_t)semitonesQ8 * slope / 256;
-  }
-  uint16_t bend = (uint32_t)pitchDepth * triangle >> 15;
-  uint8_t whole = bend >> 8;
-  uint8_t fraction = bend;
+  int32_t bipolar = (int32_t)triangle * 2 - 32768;
+
+  // Fade the maximum depth with the voice switch, from half to twelve semitones.
+  uint16_t maximumDepthQ8 = 128 + ((2944UL * voiceBlend) >> 8);
+  uint16_t depthQ8 = (uint32_t)maximumDepthQ8 * pitchAmountQ8 >> 8;
+  uint16_t offset = 3072 + bipolar * depthQ8 / 32768;
+  uint8_t whole = offset >> 8;
+  uint8_t fraction = offset;
   uint16_t ratio = pgm_read_word(ratios + whole);
   if (fraction) {
     uint16_t nextRatio = pgm_read_word(ratios + whole + 1);
-    ratio -= (uint32_t)(ratio - nextRatio) * fraction >> 8;
+    ratio += (uint32_t)(nextRatio - ratio) * fraction >> 8;
   }
   return ratio;
+}
+
+int32_t phaseSlew(uint32_t target, uint32_t current, uint16_t samples) {
+  // Divide the unsigned distance before converting it to a signed increment.
+  if (target >= current) {
+    return (int32_t)((target - current) / samples);
+  }
+  return -(int32_t)((current - target) / samples);
 }
 
 uint32_t updatePitch() {
@@ -216,8 +219,8 @@ uint32_t updatePitch() {
     int32_t distance = (int32_t)glideTargetQ4 - (int32_t)glideStartQ4;
     basePitchQ4 = glideStartQ4 + distance * glideTick / tunedGlideTicks;
   }
-  uint32_t target = ((uint32_t)basePitchQ4 * pitchRatio()) >> 1;
-  carrierSlew = ((int32_t)target - (int32_t)carrierStep) / (int16_t)samplesPerTick;
+  uint32_t target = basePitchQ4 * pitchRatio();
+  carrierSlew = phaseSlew(target, carrierStep, samplesPerTick);
   return target;
 }
 
@@ -298,10 +301,10 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   uint16_t zappyExcess = 128 + ((640UL * sweep) >> 8); // 1.5x to 4x.
   uint16_t excess = hollowExcess + ((uint32_t)(zappyExcess - hollowExcess) * voiceBlend >> 8);
   uint16_t ratioQ8 = 256 + excess;
-  // Slew at quarter scale so a resonant step beyond one cycle per sample
+  // Slew at one-eighth scale so a resonant step beyond one cycle per sample
   // stays representable. Expand it with unsigned wrap at the phase accumulator.
-  uint32_t target = (pitchStepTarget >> 10) * ratioQ8;
-  resonanceSlew = ((int32_t)target - (int32_t)resonanceStep) / (int16_t)samplesPerTick;
+  uint32_t target = (pitchStepTarget >> 11) * ratioQ8;
+  resonanceSlew = phaseSlew(target, resonanceStep, samplesPerTick);
 }
 
 void updateEcho(uint32_t pitchStepTarget) {
@@ -320,7 +323,7 @@ void updateEcho(uint32_t pitchStepTarget) {
     uint32_t target = (uint32_t)echoHistory[tap] << 16;
     echoWrite = (echoWrite + 1) & (echoBufferSize - 1);
     if (echoMix) {
-      echoSlew = ((int32_t)target - (int32_t)echoStep) / (2 * (int16_t)samplesPerTick);
+      echoSlew = phaseSlew(target, echoStep, 2 * samplesPerTick);
     } else {
       echoStep = target;
       echoSlew = 0;
@@ -354,7 +357,7 @@ int updateAudio() {
     if (carrierPhase < previousPhase) {
       resonancePhase = 0;
     } else {
-      resonancePhase += resonanceStep << 2;
+      resonancePhase += resonanceStep << 3;
     }
     // The descending optotheremin window takes the PD signal to zero at sync.
     uint8_t window = 255 - (carrierPhase >> 24);
