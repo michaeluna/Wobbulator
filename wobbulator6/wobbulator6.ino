@@ -313,8 +313,24 @@ void updateLeds() {
   if (!phaseEnabled || ((phaseLfoPhase >> 24) & upperHalf)) {
     leds |= _BV(PD5);
   }
+  // The LED updates at control rate, so a full blink needs at least two ticks.
+  static uint16_t delayLedPhaseQ7;
+  constexpr uint16_t ledTickQ7 = 1u << 7;
   if (!delayEnabled) {
+    delayLedPhaseQ7 = 0;
     leds |= _BV(PD6);
+  } else {
+    uint16_t periodQ7 = max(delayTimeQ7, (uint16_t)(2 * ledTickQ7));
+    if (delayLedPhaseQ7 >= periodQ7) {
+      delayLedPhaseQ7 = 0;
+    }
+    if (delayLedPhaseQ7 >= (periodQ7 >> 1)) {
+      leds |= _BV(PD6);
+    }
+    delayLedPhaseQ7 += ledTickQ7;
+    if (delayLedPhaseQ7 >= periodQ7) {
+      delayLedPhaseQ7 -= periodQ7;
+    }
   }
   if (!pitchEnabled || ((pitchPhase >> 24) & upperHalf)) {
     leds |= _BV(PD7);
@@ -356,7 +372,7 @@ void updatePhaseDistortion() {
   uint16_t mixQ8 = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
   phaseMixQ7 = (mixQ8 + 1) >> 1;
 
-  uint16_t zappyExcess = 128 + ((640UL * sweep) >> 8); // 1.5x to 4x.
+  uint16_t zappyExcess = 256 + ((512UL * sweep) >> 8); // 2x to 4x.
   uint16_t excess = sweep + ((uint32_t)(zappyExcess - sweep) * voiceBlend >> 8);
   pdWave = pdWaveforms[(excess + 16) >> 5];
 }
