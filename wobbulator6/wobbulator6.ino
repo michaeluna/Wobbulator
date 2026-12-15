@@ -19,9 +19,7 @@ constexpr uint16_t potOffThreshold = 24;
 constexpr uint16_t potOnThreshold = 32;
 constexpr uint16_t delayBufferSize = 512;
 constexpr uint16_t minimumDelayQ6 = 1049; // 1 ms at 16384 samples per second.
-constexpr uint16_t midpointDelayQ6 = 10486; // 10 ms.
-constexpr uint16_t maximumDelayQ6 = 32506; // 31 ms.
-constexpr uint16_t maximumDelayLfoRateQ10 = 25 * oneHz;
+constexpr uint16_t maximumDelayQ6 = 26214; // 25 ms.
 constexpr uint8_t maximumDelayMix = 102; // 40 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
@@ -58,8 +56,6 @@ uint16_t delayTargetQ6 = minimumDelayQ6;
 uint16_t delayTapQ6 = minimumDelayQ6;
 uint32_t delayPositionQ12 = (uint32_t)minimumDelayQ6 << 6;
 int16_t delayPositionStep;
-uint32_t delayLfoPhase;
-uint32_t delayLfoStep;
 uint8_t delayMix;
 int16_t delayGain;
 int8_t delayGainStep;
@@ -144,11 +140,10 @@ uint16_t readPot(uint8_t pin) {
 }
 
 uint16_t delayTimeQ6(uint16_t position) {
-  if (position <= 512) {
-    return minimumDelayQ6 + ((uint32_t)position * (midpointDelayQ6 - minimumDelayQ6) >> 9);
-  }
-  return midpointDelayQ6 +
-      (uint32_t)(position - 512) * (maximumDelayQ6 - midpointDelayQ6) / 511;
+  constexpr uint16_t firstActivePosition = 4;
+  return minimumDelayQ6 +
+      (uint32_t)(position - firstActivePosition) * (maximumDelayQ6 - minimumDelayQ6) /
+          (1023 - firstActivePosition);
 }
 
 void pollControls() {
@@ -198,13 +193,6 @@ void pollControls() {
                             abs((int)reading - (int)lastDelayReading) >= 4)) {
           lastDelayReading = reading;
           delayTargetQ6 = delayTimeQ6(reading);
-          uint16_t rateQ10 = (uint32_t)reading * maximumDelayLfoRateQ10 / 1023;
-          delayLfoStep = (uint32_t)rateQ10 << 14;
-        }
-        if (!delayEnabled) {
-          delayLfoStep = 0;
-        } else if (!wasEnabled) {
-          delayLfoPhase = 0;
         }
         break;
       }
@@ -306,7 +294,7 @@ void updateLeds() {
   if (!phaseEnabled || ((phaseLfoPhase >> 24) & upperHalf)) {
     leds |= _BV(PD5);
   }
-  if (!delayEnabled || ((delayLfoPhase >> 24) & upperHalf)) {
+  if (!delayEnabled) {
     leds |= _BV(PD6);
   }
   if (!pitchStep || ((pitchPhase >> 24) & upperHalf)) {
@@ -361,19 +349,10 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
 void updateDelay() {
   int16_t difference = (int32_t)delayTargetQ6 - delayBaseQ6;
   delayBaseQ6 += (difference > -8 && difference < 8) ? difference : difference / 8;
-  uint16_t target = delayBaseQ6;
-  if (delayEnabled) {
-    // Start the sine at its trough so engagement begins at the base delay.
-    uint8_t sine = 128 + waveSample(SIN2048_DATA, delayLfoPhase + 0xC0000000UL);
-    uint16_t depthQ6 = (delayBaseQ6 - minimumDelayQ6) >> 3;
-    target -= (uint32_t)depthQ6 * sine >> 8;
-    delayLfoPhase += delayLfoStep;
-  }
-
   // Slew the fractional read position over one control interval.
   delayPositionQ12 = (uint32_t)delayTapQ6 << 6;
-  delayPositionStep = (int32_t)target - delayTapQ6;
-  delayTapQ6 = target;
+  delayPositionStep = (int32_t)delayBaseQ6 - delayTapQ6;
+  delayTapQ6 = delayBaseQ6;
 
   uint8_t nextMix = delayMix;
   if (delayEnabled && nextMix < maximumDelayMix) {
