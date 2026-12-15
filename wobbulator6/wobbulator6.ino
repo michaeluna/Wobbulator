@@ -411,13 +411,19 @@ void updateDelay(uint32_t pitchStepTarget, bool useHistory) {
 void updateControl() {
   // A1 switches the echo on and off while the test tone stays fixed.
   static uint8_t tick;
-  ++tick;
-  if (tick == 0) {
-    underrunMonitorArmed = true;
-  }
-  if ((tick & 7) == 0) {
+  static uint16_t stableTicks;
+  if ((tick++ & 7) == 0) {
     uint16_t reading = readPot(A1);
-    delayEnabled = delayEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
+    bool enabled = delayEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
+    if (enabled != delayEnabled) {
+      delayEnabled = enabled;
+      underrunMonitorArmed = false;
+      digitalWrite(LED_BUILTIN, LOW);
+      stableTicks = 0;
+    }
+  }
+  if (stableTicks < CONTROL_RATE && ++stableTicks == CONTROL_RATE) {
+    underrunMonitorArmed = true;
   }
 
   constexpr uint32_t fixedPitchStep = 440UL << 18; // A4 at 16384 samples per second.
