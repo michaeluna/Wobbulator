@@ -29,7 +29,8 @@ constexpr uint32_t lowestGlissPitchQ4 = 262; // C0, approximately 16.35 Hz.
 constexpr uint32_t highestGlissPitchQ4 = 1023UL << 4;
 
 uint32_t carrierPhase, resonancePhase, phaseLfoPhase, tremPhase, pitchPhase;
-int32_t carrierSlew, resonanceSlew;
+int32_t carrierSlew;
+uint32_t resonanceIncrement, resonanceIncrementSlew;
 uint32_t carrierStep, resonanceStep, phaseLfoStep, phaseLfoTarget;
 uint32_t tremStep, tremTarget, pitchStep;
 uint16_t pitchAmountQ8;
@@ -40,7 +41,7 @@ constexpr uint8_t tunedGlideTicks = 12; // Match the reference's three ticks at 
 uint8_t glideTick = tunedGlideTicks;
 bool tunedPitchMode;
 uint16_t phaseFade;
-uint8_t phaseMix; // PD voice proportion in Q8.
+uint8_t phaseMixQ7; // PD voice proportion in Q7.
 bool zappyVoice;
 uint16_t voiceBlend; // 0 for hollow, 256 for zappy.
 bool phaseEnabled;
@@ -352,7 +353,8 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
 
   uint16_t hollowMix = 51 + ((77u * phaseFade) >> 8); // Fade from 20% to 50%.
   uint16_t zappyMix = 128 + ((102u * phaseFade) >> 8); // Fade from 50% to 90%.
-  phaseMix = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
+  uint16_t mixQ8 = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
+  phaseMixQ7 = (mixQ8 + 1) >> 1;
 
   // Match the optotheremin's resonant counter, synced to the base oscillator.
   // A0 sweeps the counter's frequency ratio instead of detuning a second note.
@@ -363,7 +365,10 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   // Slew at one-eighth scale so a resonant step beyond one cycle per sample
   // stays representable. Expand it with unsigned wrap at the phase accumulator.
   uint32_t target = (pitchStepTarget >> 11) * ratioQ8;
-  resonanceSlew = phaseSlew(target, resonanceStep);
+  int32_t slew = phaseSlew(target, resonanceStep);
+  resonanceIncrement = resonanceStep << 3;
+  resonanceIncrementSlew = (uint32_t)slew << 3;
+  resonanceStep += slew * samplesPerTick;
 }
 
 void updateDelay(uint32_t pitchStepTarget) {
@@ -428,7 +433,7 @@ void updateControl() {
   if (PIND & _BV(PD3)) {
     updatePhaseDistortion(fixedPitchStep);
   } else {
-    phaseMix = 0;
+    phaseMixQ7 = 0;
   }
   updateDelay(fixedPitchStep);
   updateLeds();
@@ -440,18 +445,18 @@ int updateAudio() {
   carrierPhase += carrierStep;
   int8_t sample = waveSample(SIN2048_DATA, carrierPhase);
 
-  if (phaseMix) {
-    resonanceStep += resonanceSlew;
+  if (phaseMixQ7) {
+    resonanceIncrement += resonanceIncrementSlew;
     if (carrierPhase < previousPhase) {
       resonancePhase = 0;
     } else {
-      resonancePhase += resonanceStep << 3;
+      resonancePhase += resonanceIncrement;
     }
     // The descending optotheremin window takes the PD signal to zero at sync.
     uint8_t window = 255 - (carrierPhase >> 24);
     int8_t wet = ((int16_t)waveSample(SIN2048_DATA, resonancePhase) * window) >> 8;
-    uint8_t dryMix = 256u - phaseMix;
-    sample = (sample * dryMix + wet * phaseMix) >> 8;
+    int16_t difference = (int16_t)wet - sample;
+    sample += (difference * phaseMixQ7) >> 7;
   }
 
   dryGain += dryGainStep;
