@@ -397,7 +397,8 @@ void updateDelay(uint32_t pitchStepTarget) {
   delayHistory[delayWrite++] = current;
 
   // Ramp the combined gains per sample, with one multiply per voice.
-  int16_t dryTarget = (tremGain * (256u - delayMix)) >> 8;
+  // Subtract the wet share so unity never multiplies to 65536 on AVR.
+  int16_t dryTarget = tremGain - ((tremGain * delayMix + 255u) >> 8);
   dryGainStep = dryTarget - (dryGain >> 6);
   echoGainStep = wetTarget - (echoGain >> 6);
 }
