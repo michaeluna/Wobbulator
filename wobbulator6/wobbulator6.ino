@@ -357,7 +357,9 @@ void updatePhaseDistortion() {
   uint16_t mixQ8 = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
   phaseMixQ7 = (mixQ8 + 1) >> 1;
 
-  pdWave = pdWaveforms[(sweep + 16) >> 5];
+  uint16_t zappyExcess = 128 + ((640UL * sweep) >> 8); // 1.5x to 4x.
+  uint16_t excess = sweep + ((uint32_t)(zappyExcess - sweep) * voiceBlend >> 8);
+  pdWave = pdWaveforms[(excess + 16) >> 5];
 }
 
 void updateDelay(uint32_t pitchStepTarget) {
@@ -426,11 +428,8 @@ void updateControl() {
 
   constexpr uint32_t fixedPitchStep = 440UL << 18; // A4 at 16384 samples per second.
   carrierSlew = phaseSlew(fixedPitchStep, carrierStep);
-  if (PIND & _BV(PD3)) {
-    updatePhaseDistortion();
-  } else {
-    phaseMixQ7 = 0;
-  }
+  zappyVoice = (PIND & _BV(PD3)) == 0;
+  updatePhaseDistortion();
   updateDelay(fixedPitchStep);
   updateLeds();
 }
