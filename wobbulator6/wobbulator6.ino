@@ -17,9 +17,9 @@ constexpr uint16_t maximumTremoloRateQ10 = 30 * oneHz;
 // Off thresholds allow reversed pots to stop short of the ADC rail.
 constexpr uint16_t potOffThreshold = 24;
 constexpr uint16_t potOnThreshold = 32;
-constexpr uint16_t delayBufferSize = 512;
-constexpr uint16_t minimumDelayQ6 = 1049; // 1 ms at 16384 samples per second.
-constexpr uint16_t maximumDelayQ6 = 26214; // 25 ms.
+constexpr uint8_t delayHistorySize = 8;
+constexpr uint16_t minimumDelayQ8 = 66; // 1 ms at 256 control ticks per second.
+constexpr uint16_t maximumDelayQ8 = 1638; // 25 ms.
 constexpr uint8_t maximumDelayMix = 102; // 40 percent in Q8.
 constexpr uint8_t lowestNote = 36; // C2
 constexpr uint8_t highestNote = 108; // C8
@@ -49,17 +49,23 @@ int16_t tremStartGain = unityGain;
 int16_t tremGain = unityGain;
 int16_t audioGain = unityGain * samplesPerTick;
 int16_t audioGainStep;
-int8_t delayBuffer[delayBufferSize];
-uint16_t delayWrite;
-uint16_t delayBaseQ6 = minimumDelayQ6;
-uint16_t delayTargetQ6 = minimumDelayQ6;
-uint16_t delayTapQ6 = minimumDelayQ6;
-uint32_t delayPositionQ12 = (uint32_t)minimumDelayQ6 << 6;
-int16_t delayPositionStep;
+struct DelayFrame {
+  uint32_t pitchStep;
+  uint16_t tremGain;
+};
+
+DelayFrame delayHistory[delayHistorySize];
+uint8_t delayWrite;
+uint16_t delayTimeQ8 = minimumDelayQ8;
+uint16_t delayTargetQ8 = minimumDelayQ8;
+uint32_t echoPhase, echoStep;
+int32_t echoSlew;
+int16_t echoTremGain, echoTremGainStep;
+
 uint8_t delayMix;
 int16_t delayGain;
 int8_t delayGainStep;
-bool delayEnabled;
+bool delayEnabled, pitchEnabled;
 
 int8_t waveSample(const int8_t* table, uint32_t phase) {
   return (int8_t)pgm_read_byte(table + (phase >> 21));
@@ -139,11 +145,11 @@ uint16_t readPot(uint8_t pin) {
   return 1023 - mozziAnalogRead<10>(pin);
 }
 
-uint16_t delayTimeQ6(uint16_t position) {
-  constexpr uint16_t firstActivePosition = 4;
-  return minimumDelayQ6 +
-      (uint32_t)(position - firstActivePosition) * (maximumDelayQ6 - minimumDelayQ6) /
-          (1023 - firstActivePosition);
+uint16_t mapDelayTimeQ8(uint16_t position) {
+  position = max(position, potOnThreshold);
+  return minimumDelayQ8 +
+      (uint32_t)(position - potOnThreshold) * (maximumDelayQ8 - minimumDelayQ8) /
+          (1023 - potOnThreshold);
 }
 
 void pollControls() {
@@ -170,12 +176,13 @@ void pollControls() {
     }
     case 2: {
       uint16_t reading = readPot(A2);
-      // Allow a few ADC counts at the bottom for a reliable off position.
-      if (reading <= 3) {
+      pitchEnabled = pitchEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
+      if (!pitchEnabled) {
         pitchStep = 0;
         pitchPhase = 0;
       } else {
-        uint16_t position = (uint32_t)(reading - 4) * 1023 / 1019;
+        uint16_t position = (uint32_t)(max(reading, potOnThreshold) - potOnThreshold) * 1023 /
+            (1023 - potOnThreshold);
         pitchStep = (uint32_t)potRate(position, (oneHz + 5) / 10, maximumLfoRateQ10) << 14;
         pitchAmountQ8 = ((uint32_t)position * 256 + 511) / 1023;
       }
@@ -188,11 +195,11 @@ void pollControls() {
         static uint16_t lastDelayReading;
         uint16_t reading = readPot(A1);
         bool wasEnabled = delayEnabled;
-        delayEnabled = delayEnabled ? reading > 3 : reading >= 7;
+        delayEnabled = wasEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
         if (delayEnabled && (!wasEnabled || reading == 1023 ||
                             abs((int)reading - (int)lastDelayReading) >= 4)) {
           lastDelayReading = reading;
-          delayTargetQ6 = delayTimeQ6(reading);
+          delayTargetQ8 = mapDelayTimeQ8(reading);
         }
         break;
       }
@@ -297,7 +304,7 @@ void updateLeds() {
   if (!delayEnabled) {
     leds |= _BV(PD6);
   }
-  if (!pitchStep || ((pitchPhase >> 24) & upperHalf)) {
+  if (!pitchEnabled || ((pitchPhase >> 24) & upperHalf)) {
     leds |= _BV(PD7);
   }
   PORTD = (PORTD & 0x0F) | leds; // Preserve D0-D3, including the switch pull-ups.
@@ -346,13 +353,30 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   resonanceSlew = phaseSlew(target, resonanceStep);
 }
 
-void updateDelay() {
-  int16_t difference = (int32_t)delayTargetQ6 - delayBaseQ6;
-  delayBaseQ6 += (difference > -8 && difference < 8) ? difference : difference / 8;
-  // Slew the fractional read position over one control interval.
-  delayPositionQ12 = (uint32_t)delayTapQ6 << 6;
-  delayPositionStep = (int32_t)delayBaseQ6 - delayTapQ6;
-  delayTapQ6 = delayBaseQ6;
+void updateDelay(uint32_t pitchStepTarget) {
+  constexpr uint8_t mask = delayHistorySize - 1;
+  delayHistory[delayWrite] = {pitchStepTarget, (uint16_t)tremGain};
+  if (delayEnabled || delayMix) {
+    int16_t difference = (int16_t)delayTargetQ8 - (int16_t)delayTimeQ8;
+    delayTimeQ8 += (difference > -8 && difference < 8) ? difference : difference / 8;
+
+    uint8_t tap = (delayWrite - (delayTimeQ8 >> 8)) & mask;
+    uint8_t fraction = delayTimeQ8;
+    const DelayFrame& newer = delayHistory[tap];
+    const DelayFrame& older = delayHistory[(tap - 1) & mask];
+    uint32_t pitch = newer.pitchStep;
+    // Scale before multiplying to keep the phase-step interpolation in 32 bits.
+    if (older.pitchStep >= pitch) {
+      pitch += ((older.pitchStep - pitch) >> 8) * fraction;
+    } else {
+      pitch -= ((pitch - older.pitchStep) >> 8) * fraction;
+    }
+    int16_t gainDifference = (int16_t)older.tremGain - (int16_t)newer.tremGain;
+    int16_t gain = (int16_t)newer.tremGain + ((int32_t)gainDifference * fraction >> 8);
+    echoSlew = phaseSlew(pitch, echoStep);
+    echoTremGainStep = gain - (echoTremGain >> 6);
+  }
+  delayWrite = (delayWrite + 1) & mask;
 
   uint8_t nextMix = delayMix;
   if (delayEnabled && nextMix < maximumDelayMix) {
@@ -370,7 +394,7 @@ void updateControl() {
   uint32_t pitchStepTarget = updatePitch();
   updateTremolo();
   updatePhaseDistortion(pitchStepTarget);
-  updateDelay();
+  updateDelay(pitchStepTarget);
   updateLeds();
 }
 
@@ -398,22 +422,13 @@ int updateAudio() {
 
   if (delayGain || delayGainStep) {
     delayGain += delayGainStep;
-    constexpr uint16_t mask = delayBufferSize - 1;
-    delayPositionQ12 += delayPositionStep;
-    uint16_t tapQ6 = delayPositionQ12 >> 6;
-    uint16_t tap = (delayWrite - (tapQ6 >> 6)) & mask;
-    uint8_t fraction = tapQ6 & 63;
-    int16_t delayed = delayBuffer[tap];
-    int16_t older = delayBuffer[(tap - 1) & mask];
-    delayed += ((older - delayed) * fraction) >> 6;
-    // Store the processed dry sample before mixing to keep this a single repeat.
-    delayBuffer[delayWrite] = sample;
-    delayWrite = (delayWrite + 1) & mask;
-    return sample + (((delayed - sample) * (delayGain >> 6)) >> 8);
+    echoStep += echoSlew;
+    echoPhase += echoStep;
+    echoTremGain += echoTremGainStep;
+    int16_t echo = waveSample(SIN2048_DATA, echoPhase);
+    echo = (echo * (echoTremGain >> 6)) >> 8;
+    sample += ((echo - sample) * (delayGain >> 6)) >> 8;
   }
-
-  delayBuffer[delayWrite] = sample;
-  delayWrite = (delayWrite + 1) & (delayBufferSize - 1);
   return sample;
 }
 
