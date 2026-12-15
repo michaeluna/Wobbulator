@@ -4,6 +4,7 @@ volatile bool underrunMonitorArmed;
 #include <MozziGuts.h>
 #include <tables/sin2048_int8.h>
 #include <mozzi_midi.h>
+#include "pd_wavetables.h"
 
 #define CONTROL_RATE 256
 
@@ -28,10 +29,10 @@ constexpr uint8_t scaleSize = (highestNote - lowestNote) / 12 * 7 + 1;
 constexpr uint32_t lowestGlissPitchQ4 = 262; // C0, approximately 16.35 Hz.
 constexpr uint32_t highestGlissPitchQ4 = 1023UL << 4;
 
-uint32_t carrierPhase, resonancePhase, phaseLfoPhase, tremPhase, pitchPhase;
+uint32_t carrierPhase, phaseLfoPhase, tremPhase, pitchPhase;
 int32_t carrierSlew;
-uint32_t resonanceIncrement, resonanceIncrementSlew;
-uint32_t carrierStep, resonanceStep, phaseLfoStep, phaseLfoTarget;
+const int8_t* pdWave = pdWaveforms[0];
+uint32_t carrierStep, phaseLfoStep, phaseLfoTarget;
 uint32_t tremStep, tremTarget, pitchStep;
 uint16_t pitchAmountQ8;
 uint32_t basePitchQ4;
@@ -333,7 +334,7 @@ void setup() {
   startMozzi(CONTROL_RATE);
 }
 
-void updatePhaseDistortion(uint32_t pitchStepTarget) {
+void updatePhaseDistortion() {
   if (phaseEnabled && phaseFade < CONTROL_RATE) {
     ++phaseFade;
   } else if (!phaseEnabled && phaseFade) {
@@ -356,19 +357,7 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   uint16_t mixQ8 = hollowMix + ((zappyMix - hollowMix) * voiceBlend >> 8);
   phaseMixQ7 = (mixQ8 + 1) >> 1;
 
-  // Match the optotheremin's resonant counter, synced to the base oscillator.
-  // A0 sweeps the counter's frequency ratio instead of detuning a second note.
-  uint16_t hollowExcess = sweep; // 1x to 2x.
-  uint16_t zappyExcess = 128 + ((640UL * sweep) >> 8); // 1.5x to 4x.
-  uint16_t excess = hollowExcess + ((uint32_t)(zappyExcess - hollowExcess) * voiceBlend >> 8);
-  uint16_t ratioQ8 = 256 + excess;
-  // Slew at one-eighth scale so a resonant step beyond one cycle per sample
-  // stays representable. Expand it with unsigned wrap at the phase accumulator.
-  uint32_t target = (pitchStepTarget >> 11) * ratioQ8;
-  int32_t slew = phaseSlew(target, resonanceStep);
-  resonanceIncrement = resonanceStep << 3;
-  resonanceIncrementSlew = (uint32_t)slew << 3;
-  resonanceStep += slew * samplesPerTick;
+  pdWave = pdWaveforms[(sweep + 16) >> 5];
 }
 
 void updateDelay(uint32_t pitchStepTarget) {
@@ -424,6 +413,13 @@ void updateControl() {
       stableTicks = 0;
     }
   }
+  if ((tick & 7) == 4) {
+    uint16_t reading = readPot(A0);
+    phaseEnabled = phaseEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
+    uint16_t position = phaseEnabled ?
+        (uint32_t)(reading - potOffThreshold) * 1023 / (1023 - potOffThreshold) : 0;
+    phaseLfoTarget = (uint32_t)potRate(position, 0, maximumLfoRateQ10) << 14;
+  }
   if (stableTicks < CONTROL_RATE && ++stableTicks == CONTROL_RATE) {
     underrunMonitorArmed = true;
   }
@@ -431,7 +427,7 @@ void updateControl() {
   constexpr uint32_t fixedPitchStep = 440UL << 18; // A4 at 16384 samples per second.
   carrierSlew = phaseSlew(fixedPitchStep, carrierStep);
   if (PIND & _BV(PD3)) {
-    updatePhaseDistortion(fixedPitchStep);
+    updatePhaseDistortion();
   } else {
     phaseMixQ7 = 0;
   }
@@ -440,21 +436,12 @@ void updateControl() {
 }
 
 int updateAudio() {
-  uint32_t previousPhase = carrierPhase;
   carrierStep += carrierSlew;
   carrierPhase += carrierStep;
   int8_t sample = waveSample(SIN2048_DATA, carrierPhase);
 
   if (phaseMixQ7) {
-    resonanceIncrement += resonanceIncrementSlew;
-    if (carrierPhase < previousPhase) {
-      resonancePhase = 0;
-    } else {
-      resonancePhase += resonanceIncrement;
-    }
-    // The descending optotheremin window takes the PD signal to zero at sync.
-    uint8_t window = 255 - (carrierPhase >> 24);
-    int8_t wet = ((int16_t)waveSample(SIN2048_DATA, resonancePhase) * window) >> 8;
+    int8_t wet = (int8_t)pgm_read_byte(pdWave + (uint8_t)(carrierPhase >> 24));
     int16_t difference = (int16_t)wet - sample;
     sample += (difference * phaseMixQ7) >> 7;
   }
