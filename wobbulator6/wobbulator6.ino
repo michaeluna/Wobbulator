@@ -366,7 +366,7 @@ void updatePhaseDistortion(uint32_t pitchStepTarget) {
   resonanceSlew = phaseSlew(target, resonanceStep);
 }
 
-void updateDelay(uint32_t pitchStepTarget) {
+void updateDelay(uint32_t pitchStepTarget, bool useHistory) {
   const DelayFrame current = {(uint16_t)((pitchStepTarget + 32768UL) >> 16),
                               (uint8_t)min(tremGain, (int16_t)255)};
   if (delayEnabled && delayMix < maximumDelayMix) {
@@ -376,7 +376,7 @@ void updateDelay(uint32_t pitchStepTarget) {
   }
 
   int16_t wetTarget = 0;
-  if (delayMix) {
+  if (delayMix && useHistory) {
     int16_t difference = (int32_t)delayTargetQ7 - delayTimeQ7;
     delayTimeQ7 += (difference > -8 && difference < 8) ? difference : difference / 8;
 
@@ -396,6 +396,9 @@ void updateDelay(uint32_t pitchStepTarget) {
     }
     echoSlew = phaseSlew(pitch, echoStep);
     wetTarget = (gain * delayMix) >> 8;
+  } else if (delayMix) {
+    echoSlew = phaseSlew(pitchStepTarget, echoStep);
+    wetTarget = delayMix; // Fixed diagnostic tremolo gain is unity.
   }
   delayHistory[delayWrite++] = current;
 
@@ -420,7 +423,7 @@ void updateControl() {
   constexpr uint32_t fixedPitchStep = 440UL << 18; // A4 at 16384 samples per second.
   carrierSlew = phaseSlew(fixedPitchStep, carrierStep);
   updatePhaseDistortion(fixedPitchStep);
-  updateDelay(fixedPitchStep);
+  updateDelay(fixedPitchStep, (PIND & _BV(PD3)) != 0);
   updateLeds();
 }
 
