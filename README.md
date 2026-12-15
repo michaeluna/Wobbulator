@@ -1,7 +1,24 @@
 # Wobbulator - Phase Distortion
 
-A phase-distortion variant of [Wobbulator](https://github.com/michaeluna/Wobbulator) for an ATmega328P Arduino Nano with Mozzi and mono PWM audio on D9.
+A light-controlled synth for the ATmega328P Arduino Nano. It uses Mozzi and sends mono PWM audio on D9.
 
-D3 open selects the hollow sine-based voice. D3 grounded selects the zappy resonant voice. A0 sweeps the phase-distortion resonance from off through 60 Hz, with about 1 Hz at the midpoint. A small off zone stops the sweep and lights D5 steadily. The hollow voice fades from 20% resonant mix with the sweep off to 50% when engaged. The zappy voice fades from 50% with the sweep off to 90% when engaged. Hollow sweeps the resonant oscillator from 1x to 2x the note frequency, and zappy sweeps from 1.5x to 4x. The resonance stays at full strength at high pitches for this aliasing test.
+## Quick start
 
-D2 open selects C-major notes from C2 to C8. D2 grounded selects continuous pitch from about 16.4 Hz to 1023 Hz. A2 controls centered pitch modulation up to 60 Hz. Maximum pitch depth is half a semitone in each direction in Hollow and one octave in each direction in Zappy. A3 controls tremolo up to 30 Hz. A small deadband at the off end lights D4 steadily and fades the gain back to unity over one second. A4 is the photocell. The potentiometers use reversed travel. D4, D5 and D7 light at the off position and start dark when their LFOs engage, then blink at the tremolo, resonance sweep and pitch modulation rates respectively. A1 controls a single post-effects audio repeat. The base delay goes from 1 to 10 ms in the first half of active travel, then from 10 to 31 ms in the second half. A0-A3 are off at the reversed zero end. A1 also raises a sine delay LFO from 0 to 25 Hz. The LFO briefly shortens the tap by up to one-eighth of its distance from 1 ms. The active delay settles at 40% wet. D6 is lit at off and starts dark when its LFO engages.
+[Open the Wobbulator Control Diagram](docs/wobbulator-control-diagram.pdf) for a one-page faceplate map and control guide. Print it in portrait at **Actual Size (100%)** on a **4 × 6 inch** label.
+
+The 9V battery is in the body compartment. Connect the rear-panel 1/4-inch audio output to an amplifier or effects pedal. Use the photocell to play pitch with light and shadow.
+
+## Controls
+
+| Faceplate | What it does |
+| --- | --- |
+| Voice (D3) | Open selects Hollow, a smoother sine-based voice. Grounded selects Zappy, with stronger resonance. |
+| Tune / Gliss (D2) | Open selects C-major notes from C2 to C8. Grounded selects continuous pitch from about 16.4 Hz to 1023 Hz. |
+| Pitch (A4) | The photocell controls the note or continuous pitch. |
+| Phase (A0) | Sets the resonance sweep rate up to 60 Hz. Hollow sweeps through 1×–2× wavetables and fades from about 20% to 50% wet. Zappy sweeps through 2×–4× wavetables and fades from about 50% to 90% wet. |
+| Echo (A1) | Sets the time of a single sine echo, from off at zero to one second. The echo follows saved pitch and tremolo and fades in to 40% wet. |
+| Wobble (A2) | Increases the rate and depth of pitch modulation up to 60 Hz. Maximum depth is ±½ semitone in Hollow and ±1 octave in Zappy. |
+| Tremolo (A3) | Pulses the volume at up to 30 Hz. Turning it off fades back to full volume over one second. |
+| Vol / On-Off | Sets output level and switches power. |
+
+The effect LEDs stay lit when their controls are off. D4, D5, and D7 blink with tremolo, resonance, and pitch modulation. D6 blinks at the echo period with a 50% duty cycle, limited by the LED update rate at very short settings.
