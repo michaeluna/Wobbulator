@@ -60,8 +60,9 @@ static_assert(sizeof(DelayFrame) == 3 && CONTROL_RATE == 256,
               "Delay history requires three-byte frames and an 8-bit ring index");
 DelayFrame delayHistory[delayHistorySize];
 uint8_t delayWrite;
-uint16_t delayTimeQ7 = minimumDelayQ7;
-uint16_t delayTargetQ7 = minimumDelayQ7;
+constexpr uint16_t diagnosticDelayQ7 = (CONTROL_RATE / 2) << 7;
+uint16_t delayTimeQ7 = diagnosticDelayQ7;
+uint16_t delayTargetQ7 = diagnosticDelayQ7;
 uint32_t echoPhase, echoStep;
 int32_t echoSlew;
 uint8_t delayMix;
@@ -401,11 +402,17 @@ void updateDelay(uint32_t pitchStepTarget) {
   echoGainStep = wetTarget - (echoGain >> 6);
 }
 void updateControl() {
-  pollControls();
-  uint32_t pitchStepTarget = updatePitch();
-  updateTremolo();
-  updatePhaseDistortion(pitchStepTarget);
-  updateDelay(pitchStepTarget);
+  // A1 switches the echo on and off while the test tone stays fixed.
+  static uint8_t tick;
+  if ((tick++ & 7) == 0) {
+    uint16_t reading = readPot(A1);
+    delayEnabled = delayEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
+  }
+
+  constexpr uint32_t fixedPitchStep = 440UL << 18; // A4 at 16384 samples per second.
+  carrierSlew = phaseSlew(fixedPitchStep, carrierStep);
+  updatePhaseDistortion(fixedPitchStep);
+  updateDelay(fixedPitchStep);
   updateLeds();
 }
 
