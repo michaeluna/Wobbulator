@@ -155,6 +155,7 @@ uint16_t mapDelayTimeQ7(uint16_t position) {
 void pollControls() {
   // Read one analog input per tick. A1 and A3 share one slot at 32 Hz each.
   static uint8_t slot;
+  static uint16_t lastPhaseReading, lastPitchReading, lastTremReading;
   switch (slot) {
     case 0: {
       updatePhotocellPitch(mozziAnalogRead<10>(A4), digitalRead(2) == HIGH);
@@ -163,6 +164,10 @@ void pollControls() {
     }
     case 1: {
       uint16_t reading = readPot(A0);
+      if (reading == lastPhaseReading) {
+        break;
+      }
+      lastPhaseReading = reading;
       bool enabled = phaseEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
       if (enabled && !phaseEnabled) {
         phaseLfoPhase = 0;
@@ -176,6 +181,10 @@ void pollControls() {
     }
     case 2: {
       uint16_t reading = readPot(A2);
+      if (reading == lastPitchReading) {
+        break;
+      }
+      lastPitchReading = reading;
       pitchEnabled = pitchEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
       if (!pitchEnabled) {
         pitchStep = 0;
@@ -196,14 +205,18 @@ void pollControls() {
         uint16_t reading = readPot(A1);
         bool wasEnabled = delayEnabled;
         delayEnabled = wasEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
-        if (delayEnabled && (!wasEnabled || reading == 1023 ||
-                            abs((int)reading - (int)lastDelayReading) >= 4)) {
+        if (delayEnabled && (!wasEnabled || (reading == 1023 && reading != lastDelayReading) ||
+                            abs((int)reading - (int)lastDelayReading) >= 8)) {
           lastDelayReading = reading;
           delayTargetQ7 = mapDelayTimeQ7(reading);
         }
         break;
       }
       uint16_t reading = readPot(A3);
+      if (reading == lastTremReading) {
+        break;
+      }
+      lastTremReading = reading;
       bool enabled = tremEnabled ? reading > potOffThreshold : reading >= potOnThreshold;
       if (enabled != tremEnabled) {
         tremEnabled = enabled;
@@ -400,7 +413,7 @@ int updateAudio() {
   uint32_t previousPhase = carrierPhase;
   carrierStep += carrierSlew;
   carrierPhase += carrierStep;
-  int16_t sample = waveSample(SIN2048_DATA, carrierPhase);
+  int8_t sample = waveSample(SIN2048_DATA, carrierPhase);
 
   resonanceStep += resonanceSlew;
   if (phaseMix) {
@@ -411,8 +424,9 @@ int updateAudio() {
     }
     // The descending optotheremin window takes the PD signal to zero at sync.
     uint8_t window = 255 - (carrierPhase >> 24);
-    int16_t wet = ((int16_t)waveSample(SIN2048_DATA, resonancePhase) * window) >> 8;
-    sample = (sample * (256 - (int16_t)phaseMix) + wet * (int16_t)phaseMix) >> 8;
+    int8_t wet = ((int16_t)waveSample(SIN2048_DATA, resonancePhase) * window) >> 8;
+    uint8_t dryMix = 256u - phaseMix;
+    sample = (sample * dryMix + wet * phaseMix) >> 8;
   }
 
   dryGain += dryGainStep;
