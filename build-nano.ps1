@@ -19,7 +19,6 @@ try {
   $replacement = @"
   // Keep the last PWM duty and leave the read index alone until a sample arrives.
   if (output_buffer.isEmpty()) {
-    if (::underrunMonitorArmed) PORTB |= _BV(PB5);
     return;
   }
   audioOutput(output_buffer.read());

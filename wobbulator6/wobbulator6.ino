@@ -1,6 +1,5 @@
 /* Wobbulator 6 - Phase Distortion, a Mozzi-based light-controlled synthesizer. */
 
-volatile bool underrunMonitorArmed;
 #include <MozziGuts.h>
 #include <tables/sin2048_int8.h>
 #include <mozzi_midi.h>
@@ -344,8 +343,6 @@ void setup() {
   for (uint8_t pin = 4; pin <= 7; ++pin) {
     pinMode(pin, OUTPUT);
   }
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, LOW);
   startMozzi(CONTROL_RATE);
 }
 
@@ -417,17 +414,7 @@ void updateDelay(uint32_t pitchStepTarget) {
   echoGainStep = wetTarget - (echoGain >> 6);
 }
 void updateControl() {
-  static uint16_t stableTicks;
-  bool wasDelayEnabled = delayEnabled;
   pollControls();
-  if (wasDelayEnabled != delayEnabled) {
-    underrunMonitorArmed = false;
-    digitalWrite(LED_BUILTIN, LOW);
-    stableTicks = 0;
-  }
-  if (stableTicks < CONTROL_RATE && ++stableTicks == CONTROL_RATE) {
-    underrunMonitorArmed = true;
-  }
   uint32_t pitchStepTarget = updatePitch();
   updateTremolo();
   updatePhaseDistortion();
