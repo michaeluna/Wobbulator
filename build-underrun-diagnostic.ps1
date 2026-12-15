@@ -24,6 +24,24 @@ try {
   audioOutput(output_buffer.read());
 "@
   [IO.File]::WriteAllText($header, $source.Replace($original, $replacement))
+  $bufferHeader = Join-Path $library 'CircularBuffer.h'
+  $buffer = [IO.File]::ReadAllText($bufferHeader).Replace("`r`n", "`n")
+  $wrap = "`t`tend++;`n`t`tif (end == 0) e_msb ^= 1;"
+  if ($buffer.IndexOf($wrap) -lt 0 -or $buffer.IndexOf($wrap) -ne $buffer.LastIndexOf($wrap)) {
+    throw 'Expected exactly one Mozzi 256-entry queue wrap'
+  }
+  $atomicWrap = @"
+    const uint8_t next = end + 1;
+    if (next) {
+      end = next;
+    } else {
+      ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        end = 0;
+        e_msb ^= 1;
+      }
+    }
+"@
+  [IO.File]::WriteAllText($bufferHeader, "#include <util/atomic.h>`n" + $buffer.Replace($wrap, $atomicWrap))
   & $ArduinoCli compile --fqbn arduino:avr:nano:cpu=atmega328old --library $library --output-dir $OutputDirectory (Join-Path $PSScriptRoot 'wobbulator6')
   if ($LASTEXITCODE) { throw "Arduino CLI compile failed with exit code $LASTEXITCODE" }
 } finally {
